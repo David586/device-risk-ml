@@ -1,0 +1,55 @@
+# Python environment and build artifacts
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+*.egg
+
+# Test and type-checker caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# OS and editor junk
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Raw source data (large; may contain device records).
+# CSVs live in the project root; data/ is the documented drop folder.
+/train_binar.csv
+/test_binar.csv
+/test_features.csv
+data/*
+!data/README.md
+
+# CatBoost training dumps and scratch models. The submission model
+# models/device_risk_model.joblib and reports/predictions.csv stay tracked.
+models/*.cbm
+catboost_info/
+reports/**/*.joblib
+reports/_sanity_model.joblib
+
+# Local archives
+*.zip
+*.tar.gz
+*.sha256
+
+.cursorrules

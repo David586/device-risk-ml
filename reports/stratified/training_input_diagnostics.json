@@ -1,0 +1,11 @@
+{
+  "rows": 303425,
+  "dropped_index_columns": [],
+  "label_was_present": true,
+  "duplicate_ids": 0,
+  "missing_cells": 0,
+  "future_event_rows": 0,
+  "data16_before_data18_rows": 0,
+  "data16_before_data18_share": 0.0,
+  "unknown_categories": {}
+}

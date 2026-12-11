@@ -1,0 +1,440 @@
+"""Train, compare and persist the champion model.
+
+Example:
+  python -m device_risk.train --train data/train_binar.csv --test data/test_binar.csv
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+import logging
+from pathlib import Path
+import platform
+
+import joblib
+import pandas as pd
+import sklearn
+
+from .drift import build_drift_reference, compare_snapshots, diagnose_inference_drift
+from .features import build_features
+from .io import read_snapshot_csv
+from .metrics import ranking_metrics
+from .models import (
+    apply_calibrator,
+    fit_model,
+    fit_monotonic_calibrator,
+    make_candidate,
+    predict_raw_probability,
+)
+from .schema import DEFAULT_ALERT_RATE, DEFAULT_SEED, LABEL_COL
+from .splitting import stratified_three_way_split, temporal_three_way_split
+from .validation import validate_snapshot
+
+LOG = logging.getLogger("device_risk.train")
+# Simple models first. choose_champion keeps the earliest model that is
+# within PRECISION_MARGIN of the best Precision@10%.
+MODEL_NAMES = ("dummy_prior", "device_age_rule", "logistic_regression", "catboost")
+PRECISION_MARGIN = 0.01
+SELECTION_RULE = (
+    "максимальный Precision@10% на блоке оценки; при равенстве решает PR-AUC; "
+    "более простая модель остаётся, если отстаёт не больше чем на 1 процентный пункт Precision@10%"
+)
+
+
+def choose_champion(comparison: dict) -> str:
+    """Pick the operating model. The margin is fixed before seeing scores."""
+
+    def precision(name: str) -> float:
+        return float(comparison[name]["top_k"]["10%"]["precision_at_k"])
+
+    def quality(name: str) -> tuple[float, float]:
+        return (precision(name), float(comparison[name]["pr_auc"]))
+
+    best = max(MODEL_NAMES, key=quality)
+    best_precision = precision(best)
+    eligible = [
+        name for name in MODEL_NAMES
+        if best_precision - precision(name) <= PRECISION_MARGIN
+    ]
+    return eligible[0]
+
+
+def _write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+
+
+def _write_training_report(reports_dir: Path, results: dict, split: dict, champion: str, final_calibration: dict, ablation_results: list[dict]) -> None:
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for name, metrics in results.items():
+        row = {"model": name}
+        row.update({k: v for k, v in metrics.items() if k != "top_k"})
+        for budget, values in metrics["top_k"].items():
+            row[f"precision_at_{budget}"] = values["precision_at_k"]
+            row[f"recall_at_{budget}"] = values["recall_at_k"]
+            row[f"alerts_at_{budget}"] = values["alerts"]
+        rows.append(row)
+    pd.DataFrame(rows).to_csv(reports_dir / "model_comparison.csv", index=False)
+    calibration_rows = []
+    for name, metrics in results.items():
+        for bin_number, values in enumerate(metrics.get("calibration_bins", []), start=1):
+            calibration_rows.append({"model": name, "bin": bin_number, **values})
+    pd.DataFrame(calibration_rows).to_csv(reports_dir / "calibration_table.csv", index=False)
+    pd.DataFrame(ablation_results).to_csv(reports_dir / "feature_ablation.csv", index=False)
+
+    summary = {
+        "validation_scheme": split["scheme"],
+        "split_sizes": split["sizes"],
+        "split_positive_rates": split.get("class_rates", {}),
+        "first_cut": split["first_cut"],
+        "second_cut": split["second_cut"],
+        "time_column": split.get("time_column", split["scheme"]),
+        "champion_model": champion,
+        "selection_rule": SELECTION_RULE,
+        "model_metrics": results,
+        "feature_ablation": ablation_results,
+        "final_calibration": final_calibration,
+    }
+    _write_json(reports_dir / "training_summary.json", summary)
+
+    lines = [
+        "# Результаты обучения",
+        "",
+        f"- Валидация: схема `{split['scheme']}`, три блока (обучение / калибровка / оценка).",
+        f"- Размеры блоков: `{split['sizes']}`.",
+        f"- Доля положительного класса по блокам: `{split.get('class_rates', {})}`.",
+        f"- Временная координата: `{split.get('time_column')}`; границы разреза: `{split.get('first_cut')}`, `{split.get('second_cut')}`.",
+        f"- Чемпион: **{champion}**.",
+        f"- Правило отбора: {SELECTION_RULE}.",
+        f"- Доля положительного класса на блоке оценки: `{split.get('class_rates', {}).get('evaluation')}`. У постоянного скора precision близок к этой доле, поэтому каждую модель сравнивайте с `dummy_prior`.",
+        "- Сохранённая модель обучена только на блоке обучения и откалибрована только на блоке калибровки.",
+        "- Блок оценки также участвует в выборе чемпиона, поэтому метрика победителя слегка оптимистична.",
+        "- `risk_rank` при инференсе — это порядок по сырому скору. Изотоническая калибровка не меняет порядок устройств и записывает только `risk_score`.",
+        "",
+        "## Сравнение моделей",
+        "",
+        "| Модель | ROC-AUC | PR-AUC | Brier | ECE | Precision@1% | Recall@1% | Precision@5% | Recall@5% | Precision@10% | Recall@10% |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for name, m in results.items():
+        k = m["top_k"]
+        lines.append(
+            f"| {name} | {m['roc_auc']:.4f} | {m['pr_auc']:.4f} | {m['brier']:.4f} | {m['ece']:.4f} | "
+            f"{k['1%']['precision_at_k']:.4f} | {k['1%']['recall_at_k']:.4f} | "
+            f"{k['5%']['precision_at_k']:.4f} | {k['5%']['recall_at_k']:.4f} | "
+            f"{k['10%']['precision_at_k']:.4f} | {k['10%']['recall_at_k']:.4f} |"
+        )
+    lines += [
+        "",
+        "## Как читать метрики",
+        "",
+        "Precision@10% — рабочая метрика: бюджет проверки в этом запуске равен 10% парка. PR-AUC описывает ранжирование целиком. ROC-AUC — дополнительная метрика. Brier и ECE описывают откалиброванный скор. Порог 0.5 по этому скору не использовать.",
+        "",
+        "## Абляции признаков",
+        "",
+    ]
+    if ablation_results:
+        lines += [
+            "| Эксперимент | Признаков | PR-AUC | Precision@10% | Δ Precision@10% к CatBoost |",
+            "|---|---:|---:|---:|---:|",
+        ]
+        for row in ablation_results:
+            lines.append(
+                f"| {row['experiment']} | {row['feature_count']} | {row['pr_auc']:.4f} | "
+                f"{row['precision_at_10']:.4f} | {row['delta_precision_at_10_vs_full']:.4f} |"
+            )
+    else:
+        lines.append("Абляции для этой схемы не запускались.")
+    lines += [
+        "",
+        "Абляция абсолютного времени добавляет сырые `data16`, `data18`, `data17` и сумму `data16 + data17`. Прирост там означает, что модель использует часы среза T. Эти часы сдвигаются у каждого сохранившегося устройства на T+1, поэтому такой прирост в отгружаемую модель не берётся.",
+        "",
+        "## Оговорка по калибровке",
+        "",
+        f"Калибровка финальной модели: `{final_calibration}`. Качество калибровки стоит перепроверить, когда появится следующий размеченный срез.",
+    ]
+    (reports_dir / "analysis_results.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def run_training(
+    train_path: str,
+    model_out: str,
+    *,
+    test_path: str | None = None,
+    validation_scheme: str = "temporal_data16",
+    seed: int = DEFAULT_SEED,
+    alert_rate: float = DEFAULT_ALERT_RATE,
+    catboost_iterations: int = 200,
+    catboost_depth: int = 6,
+    catboost_verbose: int = 0,
+    reports_dir: str = "reports",
+    run_ablations: bool = True,
+) -> dict:
+    if not 0 < alert_rate <= 1:
+        raise ValueError("alert_rate must be greater than 0 and at most 1")
+
+    train_raw = read_snapshot_csv(train_path, role="train")
+    train_df, train_diag = validate_snapshot(train_raw, role="train")
+    y = train_df[LABEL_COL].to_numpy(dtype=int)
+    X = build_features(train_df)
+    ids = train_df["id"].astype(str).to_numpy()
+
+    if validation_scheme == "temporal_data16":
+        split = temporal_three_way_split(train_df, time_col="data16")
+    elif validation_scheme == "temporal_reference":
+        split_frame = train_df.assign(_validation_reference=train_df["data16"] + train_df["data17"])
+        split = temporal_three_way_split(split_frame, time_col="_validation_reference")
+    elif validation_scheme == "stratified":
+        split = stratified_three_way_split(train_df, seed=seed)
+    else:
+        raise ValueError("validation_scheme must be temporal_data16, temporal_reference, or stratified")
+
+    fit_mask = split["fit"]
+    cal_mask = split["calibration"]
+    eval_mask = split["evaluation"]
+    LOG.info("Loaded %d rows; positive rate=%.4f", len(train_df), float(y.mean()))
+    split["class_rates"] = {
+        name: float(y[mask].mean())
+        for name, mask in (("fit", fit_mask), ("calibration", cal_mask), ("evaluation", eval_mask))
+    }
+    LOG.info("Split sizes: %s", split["sizes"])
+    LOG.info("Split positive rates: %s", split["class_rates"])
+    LOG.info("Feature matrix: %d rows x %d columns", X.shape[0], X.shape[1])
+
+    def _fit_and_score(name: str, frame: pd.DataFrame) -> tuple[object, object | None, dict]:
+        LOG.info("Training candidate: %s (%d columns)", name, frame.shape[1])
+        model = make_candidate(
+            name, frame, seed=seed,
+            catboost_iterations=catboost_iterations,
+            catboost_depth=catboost_depth,
+            catboost_verbose=catboost_verbose,
+        )
+        fit_model(model, name, frame.loc[fit_mask], y[fit_mask])
+        raw_cal = predict_raw_probability(model, frame.loc[cal_mask])
+        calibrator = None if name == "dummy_prior" else fit_monotonic_calibrator(raw_cal, y[cal_mask])
+        raw_eval = predict_raw_probability(model, frame.loc[eval_mask])
+        score_eval = apply_calibrator(calibrator, raw_eval)
+        metrics = ranking_metrics(
+            y[eval_mask], raw_eval, ids[eval_mask], calibrated_probabilities=score_eval,
+        )
+        metrics["calibrated"] = calibrator is not None
+        LOG.info(
+            "%s metrics: PR-AUC=%.4f ROC-AUC=%.4f Precision@10%%=%.4f",
+            name, metrics["pr_auc"], metrics["roc_auc"], metrics["top_k"]["10%"]["precision_at_k"],
+        )
+        return model, calibrator, metrics
+
+    comparison: dict[str, dict] = {}
+    candidate_models: dict[str, object] = {}
+    candidate_calibrators: dict[str, object | None] = {}
+    for name in MODEL_NAMES:
+        model, calibrator, metrics = _fit_and_score(name, X)
+        candidate_models[name] = model
+        candidate_calibrators[name] = calibrator
+        comparison[name] = metrics
+
+    champion = choose_champion(comparison)
+    LOG.info("Selected champion: %s", champion)
+
+    # Keep the evaluation block untouched: the selected model is fitted only on
+    # the fit block and its calibrator only on the dedicated calibration block.
+    # Candidate selection still uses evaluation metrics, so the reported score
+    # has selection optimism; use rolling/nested validation for production.
+    final_model = candidate_models[champion]
+    final_calibrator = candidate_calibrators[champion]
+    final_calibration_info = {
+        "method": "isotonic" if final_calibrator is not None else "none",
+        "calibration_rows": int(cal_mask.sum()),
+        "calibrated": final_calibrator is not None,
+        "evaluation_block_used_for_fit_or_calibration": False,
+    }
+
+    # Ablations are always CatBoost on the same masks. They answer two questions
+    # the comparison table cannot: does the clock inflate the score, and how
+    # much is left after device_age is removed. Deltas are versus the CatBoost
+    # row above, not versus the shipped champion.
+    ablation_results: list[dict] = []
+    if run_ablations:
+        catboost_precision = comparison["catboost"]["top_k"]["10%"]["precision_at_k"]
+        catboost_pr = comparison["catboost"]["pr_auc"]
+        variants: list[tuple[str, pd.DataFrame, str]] = [
+            (
+                "catboost_with_absolute_time",
+                build_features(train_df, include_absolute_time=True),
+                "snapshot_time,power_on_time,data17,data17_negative,snapshot_reference",
+            ),
+            (
+                "catboost_without_device_age",
+                X.drop(columns=["device_age", "device_age_negative"]),
+                "device_age,device_age_negative",
+            ),
+            (
+                "catboost_without_add1",
+                X.drop(columns=["add1", "add1_signed_log", "add1_is_zero"]),
+                "add1,add1_signed_log,add1_is_zero",
+            ),
+        ]
+        for experiment, frame, changed in variants:
+            _, _, ablation_metrics = _fit_and_score("catboost", frame)
+            ablation_results.append({
+                "experiment": experiment,
+                "changed_features": changed,
+                "feature_count": int(frame.shape[1]),
+                "roc_auc": ablation_metrics["roc_auc"],
+                "pr_auc": ablation_metrics["pr_auc"],
+                "delta_pr_auc_vs_full": ablation_metrics["pr_auc"] - catboost_pr,
+                "precision_at_10": ablation_metrics["top_k"]["10%"]["precision_at_k"],
+                "recall_at_10": ablation_metrics["top_k"]["10%"]["recall_at_k"],
+                "delta_precision_at_10_vs_full": (
+                    ablation_metrics["top_k"]["10%"]["precision_at_k"] - catboost_precision
+                ),
+            })
+
+    reference = build_drift_reference(train_df)
+    model_path = Path(model_out)
+    model_path.parent.mkdir(parents=True, exist_ok=True)
+    artifact = {
+        "artifact_version": 1,
+        "model": final_model,
+        "model_name": champion,
+        "calibrator": final_calibrator,
+        "feature_names": list(X.columns),
+        "categorical_features": list(X.select_dtypes(include=["object", "category", "string"]).columns),
+        "default_alert_rate": float(alert_rate),
+        "training_ids": frozenset(train_df["id"].astype(str).tolist()),
+        "drift_reference": reference,
+        "validation": {
+            "scheme": split["scheme"],
+            "sizes": split["sizes"],
+            "class_rates": split["class_rates"],
+            "first_cut": split["first_cut"],
+            "second_cut": split["second_cut"],
+            "time_column": split.get("time_column", split["scheme"]),
+            "candidate_metrics": comparison,
+            "feature_ablation": ablation_results,
+            "champion": champion,
+        },
+        "metadata": {
+            "created_at_utc": datetime.now(timezone.utc).isoformat(),
+            "seed": int(seed),
+            "rows": int(len(train_df)),
+            "positive_rate": float(y.mean()),
+            "feature_count": int(X.shape[1]),
+            "include_absolute_time": False,
+            "selection_rule": SELECTION_RULE,
+            "final_fit_rows": int(fit_mask.sum()),
+            "calibration_rows": int(cal_mask.sum()),
+            "evaluation_rows": int(eval_mask.sum()),
+            "final_calibration": final_calibration_info,
+            "python_version": platform.python_version(),
+            "pandas_version": pd.__version__,
+            "sklearn_version": sklearn.__version__,
+        },
+    }
+    joblib.dump(artifact, model_path, compress=3)
+
+    reports_path = Path(reports_dir)
+    reports_path.mkdir(parents=True, exist_ok=True)
+    if champion == "catboost":
+        importance = pd.DataFrame({
+            "feature": list(X.columns),
+            "importance": final_model.get_feature_importance(),
+        }).sort_values("importance", ascending=False)
+        importance.to_csv(reports_path / "feature_importance.csv", index=False)
+    elif champion == "logistic_regression":
+        pipeline = final_model
+        names = pipeline.named_steps["preprocessor"].get_feature_names_out()
+        coefficients = pipeline.named_steps["classifier"].coef_[0]
+        importance = pd.DataFrame({"feature": names, "coefficient": coefficients})
+        importance["abs_coefficient"] = importance["coefficient"].abs()
+        importance.sort_values("abs_coefficient", ascending=False).to_csv(reports_path / "feature_importance.csv", index=False)
+    elif champion == "device_age_rule":
+        pd.DataFrame({"feature": ["device_age"], "note": ["score is a monotone function of device_age"]}).to_csv(
+            reports_path / "feature_importance.csv", index=False
+        )
+
+    _write_training_report(reports_path, comparison, split, champion, final_calibration_info, ablation_results)
+    _write_json(reports_path / "training_input_diagnostics.json", train_diag.__dict__)
+
+    result = {
+        "model_path": str(model_path),
+        "champion": champion,
+        "positive_rate": float(y.mean()),
+        "comparison": comparison,
+        "feature_ablation": ablation_results,
+        "validation_scheme": split["scheme"],
+        "split_sizes": split["sizes"],
+        "split_positive_rates": split["class_rates"],
+    }
+
+    if test_path:
+        test_raw = read_snapshot_csv(test_path, role="predict")
+        test_df, test_diag = validate_snapshot(test_raw, role="predict")
+        snapshot_comparison = compare_snapshots(train_df, test_df)
+        drift = diagnose_inference_drift(test_df, reference, artifact["training_ids"])
+        _write_json(reports_path / "snapshot_comparison.json", snapshot_comparison)
+        _write_json(reports_path / "test_drift.json", drift)
+        _write_json(reports_path / "test_input_diagnostics.json", test_diag.__dict__)
+        result["snapshot_comparison"] = snapshot_comparison
+        result["test_drift"] = drift
+
+    return result
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Train and compare device risk models")
+    parser.add_argument("--train", required=True, help="Path to train_binar.csv")
+    parser.add_argument("--test", default=None, help="Optional T+1 snapshot for feature-only drift audit")
+    parser.add_argument("--model-out", default="models/device_risk_model.joblib")
+    parser.add_argument("--reports-dir", default="reports")
+    parser.add_argument("--validation-scheme", choices=["temporal_data16", "temporal_reference", "stratified"], default="temporal_data16")
+    parser.add_argument("--sanity-scheme", choices=["temporal_data16", "temporal_reference", "stratified"], default=None, help="Optional second scheme. Metrics only; the shipped model stays the primary one.")
+    parser.add_argument("--alert-rate", type=float, default=DEFAULT_ALERT_RATE)
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--catboost-iterations", type=int, default=200)
+    parser.add_argument("--catboost-depth", type=int, default=6)
+    parser.add_argument("--catboost-verbose", type=int, default=50, help="CatBoost log period. 0 is silent.")
+    parser.add_argument("--skip-ablations", action="store_true")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    LOG.info("Full-snapshot training. Run this in a terminal; CatBoost on ~300k rows takes a while.")
+    result = run_training(
+        args.train, args.model_out, test_path=args.test,
+        validation_scheme=args.validation_scheme, seed=args.seed,
+        alert_rate=args.alert_rate, catboost_iterations=args.catboost_iterations,
+        catboost_depth=args.catboost_depth, catboost_verbose=args.catboost_verbose,
+        reports_dir=args.reports_dir, run_ablations=not args.skip_ablations,
+    )
+    if args.sanity_scheme:
+        sanity_dir = str(Path(args.reports_dir) / args.sanity_scheme)
+        sanity_model = str(Path(args.reports_dir) / "_sanity_model.joblib")
+        LOG.info("Sanity scheme %s. The shipped model is not replaced.", args.sanity_scheme)
+        sanity = run_training(
+            args.train, sanity_model, test_path=None,
+            validation_scheme=args.sanity_scheme, seed=args.seed,
+            alert_rate=args.alert_rate, catboost_iterations=args.catboost_iterations,
+            catboost_depth=args.catboost_depth, catboost_verbose=args.catboost_verbose,
+            reports_dir=sanity_dir, run_ablations=False,
+        )
+        Path(sanity_model).unlink(missing_ok=True)
+        result["sanity_scheme"] = args.sanity_scheme
+        result["sanity_champion"] = sanity["champion"]
+        result["sanity_reports_dir"] = sanity_dir
+    champion_metrics = result["comparison"][result["champion"]]
+    print(json.dumps({
+        "champion": result["champion"],
+        "validation_scheme": result["validation_scheme"],
+        "precision_at_10": champion_metrics["top_k"]["10%"]["precision_at_k"],
+        "pr_auc": champion_metrics["pr_auc"],
+        "model_path": result["model_path"],
+        "reports_dir": args.reports_dir,
+        "sanity_scheme": result.get("sanity_scheme"),
+        "sanity_champion": result.get("sanity_champion"),
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
