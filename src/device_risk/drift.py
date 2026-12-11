@@ -8,6 +8,11 @@ from .features import build_features
 from .schema import FLAG_COLS, ID_COL, SNAPSHOT_TIME_COL
 
 NUMERIC_DRIFT_COLS = ["data16", "data17", "data18", "add1", "add2"]
+# Engineered features with the largest CatBoost importance. Raw columns alone
+# miss the T -> T+1 collapse of event recency into a narrow range.
+MODEL_FEATURE_DRIFT_COLS = ["device_age", "last_event_delta", "data1_delta", "event_count", "past_event_count"]
+PSI_WATCH = 0.10
+PSI_WARNING = 0.25
 
 
 def _numeric_reference(values: pd.Series, bins: int = 10) -> dict:
@@ -53,10 +58,8 @@ def build_drift_reference(train_df: pd.DataFrame) -> dict:
     numeric["snapshot_reference"] = _numeric_reference(
         train_df["data16"].astype(float) + train_df["data17"].astype(float)
     )
-    numeric["device_age"] = _numeric_reference(
-        train_df["data16"].astype(float) - train_df["data18"].astype(float)
-    )
-    numeric["event_count"] = _numeric_reference(X["event_count"])
+    for col in MODEL_FEATURE_DRIFT_COLS:
+        numeric[col] = _numeric_reference(X[col])
     categorical = {col: _category_reference(train_df[col]) for col in FLAG_COLS}
     return {"numeric": numeric, "categorical": categorical}
 
@@ -88,18 +91,24 @@ def diagnose_inference_drift(
     reference: dict,
     train_ids: set[str] | frozenset[str] | None = None,
 ) -> dict:
+    X = build_features(inference_df)
     numeric_results = {}
     for col, profile in reference.get("numeric", {}).items():
-        if col == "device_age":
-            vals = inference_df["data16"].astype(float) - inference_df["data18"].astype(float)
-        elif col == "snapshot_reference":
+        if col == "snapshot_reference":
             vals = inference_df["data16"].astype(float) + inference_df["data17"].astype(float)
-        elif col == "event_count":
-            vals = (inference_df[[f"data{i}" for i in range(1, 16)]].fillna(0) > 0).sum(axis=1)
+        elif col in X.columns:
+            vals = X[col]
         else:
             vals = inference_df[col]
         psi = _numeric_psi(vals, profile)
-        numeric_results[col] = {"psi": psi, "status": "warning" if psi >= 0.25 else "watch" if psi >= 0.10 else "ok"}
+        x = pd.to_numeric(vals, errors="coerce").to_numpy(dtype=float)
+        finite = x[np.isfinite(x)]
+        numeric_results[col] = {
+            "psi": psi,
+            "status": "warning" if psi >= PSI_WARNING else "watch" if psi >= PSI_WATCH else "ok",
+            "below_train_min_share": float((finite < profile["edges"][0]).mean()) if finite.size else 0.0,
+            "above_train_max_share": float((finite > profile["edges"][-1]).mean()) if finite.size else 0.0,
+        }
 
     category_results = {}
     for col, profile in reference.get("categorical", {}).items():
@@ -119,7 +128,11 @@ def diagnose_inference_drift(
 
     max_psi = max((v["psi"] for v in numeric_results.values()), default=0.0)
     max_unknown = max((v["unknown_share"] for v in category_results.values()), default=0.0)
-    overall = "warning" if max_psi >= 0.25 or max_unknown >= 0.05 else "watch" if max_psi >= 0.10 or max_unknown >= 0.01 else "ok"
+    overall = (
+        "warning" if max_psi >= PSI_WARNING or max_unknown >= 0.05
+        else "watch" if max_psi >= PSI_WATCH or max_unknown >= 0.01
+        else "ok"
+    )
     return {
         "overall_status": overall,
         "numeric_psi": numeric_results,
