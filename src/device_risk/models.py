@@ -10,15 +10,18 @@ from sklearn.impute import SimpleImputer
 from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, RobustScaler
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 
 class DeviceAgeRanker:
     """Rank by device age. Higher age means higher score.
 
-    The score is a min-max scaling fit on the training rows only, so the
-    order is the order of device_age. Isotonic calibration, when it is fit
-    later, turns that rank into a probability without changing the order.
+    The score is a logistic function of device_age standardized on the
+    training rows, so it stays strictly increasing outside the training
+    range: on later snapshots many devices are older than any fit row, and a
+    clipped score would leave their order to the id tie-break. Isotonic
+    calibration, when it is fit later, turns that rank into a probability
+    without changing the order.
     """
 
     def fit(self, X: pd.DataFrame, y: np.ndarray) -> "DeviceAgeRanker":
@@ -28,14 +31,14 @@ class DeviceAgeRanker:
         if finite.size == 0:
             raise ValueError("device_age has no finite values")
         self.min_age_ = float(finite.min())
-        self.max_age_ = float(finite.max())
+        self.mean_age_ = float(finite.mean())
+        self.scale_age_ = max(float(finite.std()), 1.0)
         return self
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
         age = pd.to_numeric(X["device_age"], errors="coerce").to_numpy(dtype=float)
-        span = max(self.max_age_ - self.min_age_, 1.0)
         filled = np.where(np.isfinite(age), age, self.min_age_)
-        score = np.clip((filled - self.min_age_) / span, 1e-6, 1.0 - 1e-6)
+        score = 1.0 / (1.0 + np.exp(-(filled - self.mean_age_) / self.scale_age_))
         return np.column_stack([1.0 - score, score])
 
 
@@ -56,9 +59,13 @@ def make_candidate(
     if name == "device_age_rule":
         return DeviceAgeRanker()
     if name == "logistic_regression":
+        # add1 is zero in most rows, so its IQR is 0 and RobustScaler would leave
+        # values in the millions; liblinear then stopped before convergence and
+        # gave run-to-run different scores. StandardScaler + lbfgs converges
+        # and is deterministic.
         numeric_pipe = Pipeline([
-            ("imputer", SimpleImputer(strategy="median", add_indicator=True)),
-            ("scaler", RobustScaler()),
+            ("imputer", SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True)),
+            ("scaler", StandardScaler()),
         ])
         categorical_pipe = Pipeline([
             ("imputer", SimpleImputer(strategy="constant", fill_value="__MISSING__")),
@@ -72,7 +79,7 @@ def make_candidate(
         ], remainder="drop")
         return Pipeline([
             ("preprocessor", preprocessor),
-            ("classifier", LogisticRegression(C=0.1, max_iter=400, solver="liblinear", random_state=seed)),
+            ("classifier", LogisticRegression(C=0.1, max_iter=2000, solver="lbfgs", random_state=seed)),
         ])
     if name == "catboost":
         return CatBoostClassifier(
