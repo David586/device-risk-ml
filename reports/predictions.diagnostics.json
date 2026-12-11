@@ -1,6 +1,6 @@
 {
   "rows": 434863,
-  "model": "catboost",
+  "model": "logistic_regression",
   "policy": {
     "type": "alert_rate",
     "value": 0.1
@@ -9,8 +9,8 @@
   "alerts": 43486,
   "alert_share": 0.09999931012755742,
   "score_min": 0.0,
-  "score_median": 0.84251968503937,
-  "score_max": 0.978401727861771,
+  "score_median": 0.8969072164948454,
+  "score_max": 1.0,
   "rank_source": "raw_score_before_isotonic_calibration",
   "validation": {
     "rows": 434863,
@@ -20,43 +20,76 @@
     "missing_cells": 0,
     "future_event_rows": 0,
     "data16_before_data18_rows": 0,
-    "data16_before_data18_share": 0.0,
-    "unknown_categories": {}
+    "data16_before_data18_share": 0.0
   },
   "drift": {
     "overall_status": "warning",
     "numeric_psi": {
       "data16": {
         "psi": 1.1277184771998345,
-        "status": "warning"
+        "status": "warning",
+        "below_train_min_share": 0.0002874468510772358,
+        "above_train_max_share": 0.008913151958202928
       },
       "data17": {
         "psi": 3.840102705298628,
-        "status": "warning"
+        "status": "warning",
+        "below_train_min_share": 0.013951520363884718,
+        "above_train_max_share": 0.06993236950487855
       },
       "data18": {
         "psi": 0.9097972558153098,
-        "status": "warning"
+        "status": "warning",
+        "below_train_min_share": 0.0,
+        "above_train_max_share": 0.07661033474910489
       },
       "add1": {
         "psi": 0.04334883046315264,
-        "status": "ok"
+        "status": "ok",
+        "below_train_min_share": 0.0,
+        "above_train_max_share": 0.0
       },
       "add2": {
         "psi": 3.858650783189002,
-        "status": "warning"
+        "status": "warning",
+        "below_train_min_share": 3.6793196937886183e-05,
+        "above_train_max_share": 0.0
       },
       "snapshot_reference": {
         "psi": 14.172683296333375,
-        "status": "warning"
+        "status": "warning",
+        "below_train_min_share": 0.0,
+        "above_train_max_share": 0.2238337131464392
       },
       "device_age": {
         "psi": 0.7136407387950096,
-        "status": "warning"
+        "status": "warning",
+        "below_train_min_share": 0.007340242789108294,
+        "above_train_max_share": 0.0007634588364611384
+      },
+      "last_event_delta": {
+        "psi": 7.545600449972893,
+        "status": "warning",
+        "below_train_min_share": 0.0,
+        "above_train_max_share": 0.0
+      },
+      "data1_delta": {
+        "psi": 0.95380020093663,
+        "status": "warning",
+        "below_train_min_share": 0.0,
+        "above_train_max_share": 0.0005387116746864016
       },
       "event_count": {
         "psi": 8.397786248056859,
-        "status": "warning"
+        "status": "warning",
+        "below_train_min_share": 0.0,
+        "above_train_max_share": 1.1497874043089433e-05
+      },
+      "past_event_count": {
+        "psi": 8.397786248056859,
+        "status": "warning",
+        "below_train_min_share": 0.0,
+        "above_train_max_share": 1.1497874043089433e-05
       }
     },
     "unknown_categories": {

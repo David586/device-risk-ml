@@ -51,5 +51,3 @@ reports/_sanity_model.joblib
 *.zip
 *.tar.gz
 *.sha256
-
-.cursorrules
