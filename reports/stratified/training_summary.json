@@ -13,8 +13,10 @@
   "first_cut": null,
   "second_cut": null,
   "time_column": null,
+  "t1_recency_cap": null,
   "champion_model": "catboost",
-  "selection_rule": "максимальный Precision@10% на блоке оценки; при равенстве решает PR-AUC; более простая модель остаётся, если отстаёт не больше чем на 1 процентный пункт Precision@10%",
+  "selection_basis": "evaluation",
+  "selection_rule": "максимальный Precision@10% на срезе блока оценки, похожем на T+1 (если test передан), иначе на всём блоке оценки; при равенстве решает PR-AUC; более простая модель остаётся, если отстаёт не больше чем на 1 процентный пункт Precision@10%",
   "model_metrics": {
     "dummy_prior": {
       "n": 45514,
@@ -119,9 +121,9 @@
       "positive_rate": 0.3726325965636947,
       "roc_auc": 0.8779926095425286,
       "pr_auc": 0.7607284414505956,
-      "brier": 0.12410985098337737,
-      "log_loss": 0.3728968739749903,
-      "ece": 0.004603839559887075,
+      "brier": 0.1241098509508959,
+      "log_loss": 0.3728968737886729,
+      "ece": 0.0046038397282296625,
       "calibration_bins": [
         {
           "n": 4552,
@@ -170,7 +172,7 @@
         },
         {
           "n": 4551,
-          "mean_predicted": 0.9002917108406859,
+          "mean_predicted": 0.9002917125242598,
           "observed_rate": 0.895627334651725
         }
       ],
@@ -214,17 +216,12 @@
       "n": 45514,
       "positive_count": 16960,
       "positive_rate": 0.3726325965636947,
-      "roc_auc": 0.9415288361277739,
-      "pr_auc": 0.8790854775088179,
-      "brier": 0.09206809579890066,
-      "log_loss": 0.2864863821077613,
-      "ece": 0.004478433741878128,
+      "roc_auc": 0.9430182145778736,
+      "pr_auc": 0.8822004980257626,
+      "brier": 0.09091627962442159,
+      "log_loss": 0.28339713807449746,
+      "ece": 0.003900233319078446,
       "calibration_bins": [
-        {
-          "n": 4552,
-          "mean_predicted": 1e-08,
-          "observed_rate": 0.0002196836555360281
-        },
         {
           "n": 4552,
           "mean_predicted": 1e-08,
@@ -232,43 +229,48 @@
         },
         {
           "n": 4552,
-          "mean_predicted": 0.0019273769147513439,
-          "observed_rate": 0.001977152899824253
+          "mean_predicted": 1e-08,
+          "observed_rate": 0.0
         },
         {
           "n": 4552,
-          "mean_predicted": 0.005484560770851415,
-          "observed_rate": 0.006810193321616872
+          "mean_predicted": 0.0010071543957609183,
+          "observed_rate": 0.0013181019332161687
+        },
+        {
+          "n": 4552,
+          "mean_predicted": 0.005599240475273332,
+          "observed_rate": 0.007908611599297012
         },
         {
           "n": 4551,
-          "mean_predicted": 0.11875726040439487,
-          "observed_rate": 0.11997363216875412
+          "mean_predicted": 0.11623186835582176,
+          "observed_rate": 0.11799604482531312
         },
         {
           "n": 4551,
-          "mean_predicted": 0.40366294980048834,
-          "observed_rate": 0.41507361019556144
+          "mean_predicted": 0.39897572553494487,
+          "observed_rate": 0.4047462096242584
         },
         {
           "n": 4551,
-          "mean_predicted": 0.6001382523134495,
-          "observed_rate": 0.5838277301691935
+          "mean_predicted": 0.5951186350701227,
+          "observed_rate": 0.5849263898044386
         },
         {
           "n": 4551,
-          "mean_predicted": 0.7865595924599087,
-          "observed_rate": 0.7844429795649308
+          "mean_predicted": 0.7923448148367428,
+          "observed_rate": 0.7872994946165678
         },
         {
           "n": 4551,
-          "mean_predicted": 0.8821497966648881,
-          "observed_rate": 0.8903537684025489
+          "mean_predicted": 0.8852144832128426,
+          "observed_rate": 0.897604921995166
         },
         {
           "n": 4551,
-          "mean_predicted": 0.9200380412187473,
-          "observed_rate": 0.9235332893869479
+          "mean_predicted": 0.9236294789914602,
+          "observed_rate": 0.9244122170951439
         }
       ],
       "top_k": {
@@ -284,25 +286,25 @@
           "alert_rate": 0.05,
           "k": 2275,
           "alerts": 2275,
-          "precision_at_k": 0.9371428571428572,
-          "recall_at_k": 0.12570754716981133,
-          "lift_at_k": 2.514924528301887
+          "precision_at_k": 0.9389010989010989,
+          "recall_at_k": 0.1259433962264151,
+          "lift_at_k": 2.519642960812772
         },
         "10%": {
           "alert_rate": 0.1,
           "k": 4551,
           "alerts": 4551,
-          "precision_at_k": 0.9215557020435069,
-          "recall_at_k": 0.2472877358490566,
-          "lift_at_k": 2.4730947065335007
+          "precision_at_k": 0.9259503405844869,
+          "recall_at_k": 0.24846698113207547,
+          "lift_at_k": 2.4848881958350435
         },
         "20%": {
           "alert_rate": 0.2,
           "k": 9102,
           "alerts": 9102,
-          "precision_at_k": 0.9065040650406504,
-          "recall_at_k": 0.486497641509434,
-          "lift_at_k": 2.432702005675717
+          "precision_at_k": 0.9111184355086794,
+          "recall_at_k": 0.4889740566037736,
+          "lift_at_k": 2.4450851694423372
         }
       },
       "calibrated": true
@@ -410,6 +412,9 @@
     "method": "isotonic",
     "calibration_rows": 45514,
     "calibrated": true,
-    "evaluation_block_used_for_fit_or_calibration": false
+    "final_fit": "fit_block",
+    "final_fit_rows": 212397,
+    "evaluation_block_used_for_fit_or_calibration": false,
+    "calibration_in_sample": false
   }
 }

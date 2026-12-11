@@ -302,8 +302,7 @@
     "missing_cells": 0,
     "future_event_rows": 0,
     "data16_before_data18_rows": 0,
-    "data16_before_data18_share": 0.0,
-    "unknown_categories": {}
+    "data16_before_data18_share": 0.0
   },
   "train": {
     "rows": 303425,
@@ -596,9 +595,122 @@
       "add1": 0.3881984641888229,
       "add2": -0.0533652997358789
     },
-    "positive_rate_by_data16_decile": [],
-    "positive_rate_by_device_age_decile": [],
-    "positive_rate_by_add1_decile": [],
+    "positive_rate_by_data16_decile": [
+      {
+        "bucket": "(18418.999, 21036.0]",
+        "count": 30410,
+        "positive_rate": 0.001611312068398553
+      },
+      {
+        "bucket": "(21036.0, 21334.0]",
+        "count": 30347,
+        "positive_rate": 0.007513098494085083
+      },
+      {
+        "bucket": "(21334.0, 21575.0]",
+        "count": 30381,
+        "positive_rate": 0.029097133076593923
+      },
+      {
+        "bucket": "(21575.0, 21807.0]",
+        "count": 30320,
+        "positive_rate": 0.12803430079155673
+      },
+      {
+        "bucket": "(21807.0, 21942.0]",
+        "count": 30506,
+        "positive_rate": 0.4068707795187832
+      },
+      {
+        "bucket": "(21942.0, 22061.0]",
+        "count": 30276,
+        "positive_rate": 0.46581450653983353
+      },
+      {
+        "bucket": "(22061.0, 22218.0]",
+        "count": 30344,
+        "positive_rate": 0.5348339045610335
+      },
+      {
+        "bucket": "(22218.0, 22331.0]",
+        "count": 30384,
+        "positive_rate": 0.729594523433386
+      },
+      {
+        "bucket": "(22331.0, 22484.0]",
+        "count": 30154,
+        "positive_rate": 0.6749684950586987
+      },
+      {
+        "bucket": "(22484.0, 23332.0]",
+        "count": 30303,
+        "positive_rate": 0.7509487509487509
+      }
+    ],
+    "positive_rate_by_device_age_decile": [
+      {
+        "bucket": "(2303.999, 5299.0]",
+        "count": 30408,
+        "positive_rate": 0.0
+      },
+      {
+        "bucket": "(5299.0, 5456.0]",
+        "count": 30402,
+        "positive_rate": 0.0
+      },
+      {
+        "bucket": "(5456.0, 5620.0]",
+        "count": 30354,
+        "positive_rate": 0.012980167358502997
+      },
+      {
+        "bucket": "(5620.0, 5814.0]",
+        "count": 30246,
+        "positive_rate": 0.06751305957812603
+      },
+      {
+        "bucket": "(5814.0, 6119.0]",
+        "count": 30366,
+        "positive_rate": 0.24497793584930513
+      },
+      {
+        "bucket": "(6119.0, 6463.0]",
+        "count": 30341,
+        "positive_rate": 0.5923667644441515
+      },
+      {
+        "bucket": "(6463.0, 6667.0]",
+        "count": 30464,
+        "positive_rate": 0.7488511029411765
+      },
+      {
+        "bucket": "(6667.0, 6862.0]",
+        "count": 30275,
+        "positive_rate": 0.5645582163501238
+      },
+      {
+        "bucket": "(6862.0, 7118.0]",
+        "count": 30289,
+        "positive_rate": 0.5996896563108719
+      },
+      {
+        "bucket": "(7118.0, 8234.0]",
+        "count": 30280,
+        "positive_rate": 0.8965323645970938
+      }
+    ],
+    "positive_rate_by_add1_decile": [
+      {
+        "bucket": "(-0.001, 11.839]",
+        "count": 300297,
+        "positive_rate": 0.371738645407713
+      },
+      {
+        "bucket": "(11.839, 17.084]",
+        "count": 3128,
+        "positive_rate": 0.4578005115089514
+      }
+    ],
     "positive_rate_by_event_count": [
       {
         "event_count": 2,
@@ -783,8 +895,7 @@
     "missing_cells": 0,
     "future_event_rows": 0,
     "data16_before_data18_rows": 0,
-    "data16_before_data18_share": 0.0,
-    "unknown_categories": {}
+    "data16_before_data18_share": 0.0
   },
   "snapshot_comparison": {
     "train_rows": 303425,
@@ -828,35 +939,69 @@
     "numeric_psi": {
       "data16": {
         "psi": 1.1277184771998345,
-        "status": "warning"
+        "status": "warning",
+        "below_train_min_share": 0.0002874468510772358,
+        "above_train_max_share": 0.008913151958202928
       },
       "data17": {
         "psi": 3.840102705298628,
-        "status": "warning"
+        "status": "warning",
+        "below_train_min_share": 0.013951520363884718,
+        "above_train_max_share": 0.06993236950487855
       },
       "data18": {
         "psi": 0.9097972558153098,
-        "status": "warning"
+        "status": "warning",
+        "below_train_min_share": 0.0,
+        "above_train_max_share": 0.07661033474910489
       },
       "add1": {
         "psi": 0.04334883046315264,
-        "status": "ok"
+        "status": "ok",
+        "below_train_min_share": 0.0,
+        "above_train_max_share": 0.0
       },
       "add2": {
         "psi": 3.858650783189002,
-        "status": "warning"
+        "status": "warning",
+        "below_train_min_share": 3.6793196937886183e-05,
+        "above_train_max_share": 0.0
       },
       "snapshot_reference": {
         "psi": 14.172683296333375,
-        "status": "warning"
+        "status": "warning",
+        "below_train_min_share": 0.0,
+        "above_train_max_share": 0.2238337131464392
       },
       "device_age": {
         "psi": 0.7136407387950096,
-        "status": "warning"
+        "status": "warning",
+        "below_train_min_share": 0.007340242789108294,
+        "above_train_max_share": 0.0007634588364611384
+      },
+      "last_event_delta": {
+        "psi": 7.545600449972893,
+        "status": "warning",
+        "below_train_min_share": 0.0,
+        "above_train_max_share": 0.0
+      },
+      "data1_delta": {
+        "psi": 0.95380020093663,
+        "status": "warning",
+        "below_train_min_share": 0.0,
+        "above_train_max_share": 0.0005387116746864016
       },
       "event_count": {
         "psi": 8.397786248056859,
-        "status": "warning"
+        "status": "warning",
+        "below_train_min_share": 0.0,
+        "above_train_max_share": 1.1497874043089433e-05
+      },
+      "past_event_count": {
+        "psi": 8.397786248056859,
+        "status": "warning",
+        "below_train_min_share": 0.0,
+        "above_train_max_share": 1.1497874043089433e-05
       }
     },
     "unknown_categories": {

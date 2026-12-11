@@ -32,7 +32,6 @@ class ValidationDiagnostics:
     future_event_rows: int
     data16_before_data18_rows: int
     data16_before_data18_share: float
-    unknown_categories: dict[str, int]
 
 
 def _drop_index_columns(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
@@ -133,6 +132,5 @@ def validate_snapshot(
         future_event_rows=future_event_rows,
         data16_before_data18_rows=bad_age_count,
         data16_before_data18_share=bad_age_share,
-        unknown_categories={},
     )
     return df, diagnostics

@@ -16,9 +16,38 @@ from .io import read_snapshot_csv
 from .metrics import rank_scores, top_k_count
 from .models import apply_calibrator, predict_raw_probability
 from .schema import DEFAULT_ALERT_RATE, ID_COL
-from .validation import validate_snapshot
+from .validation import ValidationDiagnostics, validate_snapshot
 
 LOG = logging.getLogger("device_risk.predict")
+
+
+def log_input_warnings(validation_diag: ValidationDiagnostics, drift: dict) -> None:
+    """Surface deviations in the log. Predictions are never altered by drift."""
+    if validation_diag.data16_before_data18_rows:
+        LOG.warning(
+            "data16 < data18 in %d rows (%.4f%%); device_age is negative there",
+            validation_diag.data16_before_data18_rows, 100 * validation_diag.data16_before_data18_share,
+        )
+    new_devices = drift.get("new_devices") or {}
+    if new_devices.get("new_count"):
+        LOG.warning(
+            "%d devices (%.2f%%) were not present in the training snapshot",
+            new_devices["new_count"], 100 * new_devices["new_share"],
+        )
+    for col, result in drift.get("unknown_categories", {}).items():
+        if result["unknown_count"]:
+            LOG.warning(
+                "%s: %d rows (%.4f%%) have categories unseen in training",
+                col, result["unknown_count"], 100 * result["unknown_share"],
+            )
+    for col, result in drift.get("numeric_psi", {}).items():
+        if result["status"] == "warning":
+            LOG.warning(
+                "%s: PSI=%.3f vs training; outside training range: %.2f%% below, %.2f%% above",
+                col, result["psi"], 100 * result["below_train_min_share"], 100 * result["above_train_max_share"],
+            )
+    if drift.get("overall_status") != "ok":
+        LOG.warning("Overall drift status: %s. risk_score is not a calibrated probability for this batch", drift["overall_status"])
 
 
 def run_prediction(
@@ -75,6 +104,7 @@ def run_prediction(
         artifact["drift_reference"],
         artifact.get("training_ids"),
     )
+    log_input_warnings(validation_diag, drift)
     diagnostics = {
         "rows": int(len(inference_df)),
         "model": artifact["model_name"],
