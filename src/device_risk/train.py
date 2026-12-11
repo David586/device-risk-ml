@@ -1,7 +1,7 @@
 """Train, compare and persist the champion model.
 
 Example:
-  python -m device_risk.train --train data/train_binar.csv --test data/test_binar.csv
+  python -m device_risk.train --train train_binar.csv --test test_binar.csv
 """
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from pathlib import Path
 import platform
 
 import joblib
+import numpy as np
 import pandas as pd
 import sklearn
 
@@ -36,20 +37,38 @@ LOG = logging.getLogger("device_risk.train")
 # within PRECISION_MARGIN of the best Precision@10%.
 MODEL_NAMES = ("dummy_prior", "device_age_rule", "logistic_regression", "catboost")
 PRECISION_MARGIN = 0.01
+# On T+1 every device had an event within a few dozen time units of data16,
+# while T spans up to ~1800. Metrics restricted to evaluation rows inside the
+# T+1 recency range show how the ranking transfers to that support.
+RECENCY_FEATURE = "last_event_delta"
+SUPPORT_SLICE = "t1_support_slice"
 SELECTION_RULE = (
-    "максимальный Precision@10% на блоке оценки; при равенстве решает PR-AUC; "
+    "максимальный Precision@10% на срезе блока оценки, похожем на T+1 (если test передан), "
+    "иначе на всём блоке оценки; при равенстве решает PR-AUC; "
     "более простая модель остаётся, если отстаёт не больше чем на 1 процентный пункт Precision@10%"
 )
+FINAL_FIT_SCOPES = ("fit_block", "all")
+
+
+def selection_basis(comparison: dict) -> str:
+    """Use the T+1-like slice when every candidate has metrics on it."""
+    if all(comparison[name].get(SUPPORT_SLICE) for name in MODEL_NAMES):
+        return SUPPORT_SLICE
+    return "evaluation"
 
 
 def choose_champion(comparison: dict) -> str:
     """Pick the operating model. The margin is fixed before seeing scores."""
+    basis = selection_basis(comparison)
+
+    def block(name: str) -> dict:
+        return comparison[name][SUPPORT_SLICE] if basis == SUPPORT_SLICE else comparison[name]
 
     def precision(name: str) -> float:
-        return float(comparison[name]["top_k"]["10%"]["precision_at_k"])
+        return float(block(name)["top_k"]["10%"]["precision_at_k"])
 
     def quality(name: str) -> tuple[float, float]:
-        return (precision(name), float(comparison[name]["pr_auc"]))
+        return (precision(name), float(block(name)["pr_auc"]))
 
     best = max(MODEL_NAMES, key=quality)
     best_precision = precision(best)
@@ -70,11 +89,18 @@ def _write_training_report(reports_dir: Path, results: dict, split: dict, champi
     rows = []
     for name, metrics in results.items():
         row = {"model": name}
-        row.update({k: v for k, v in metrics.items() if k != "top_k"})
+        row.update({k: v for k, v in metrics.items() if k not in {"top_k", "calibration_bins", "t1_support_slice"}})
         for budget, values in metrics["top_k"].items():
             row[f"precision_at_{budget}"] = values["precision_at_k"]
             row[f"recall_at_{budget}"] = values["recall_at_k"]
             row[f"alerts_at_{budget}"] = values["alerts"]
+        support = metrics.get("t1_support_slice")
+        if support:
+            row["t1_support_n"] = support["n"]
+            row["t1_support_positive_rate"] = support["positive_rate"]
+            row["t1_support_roc_auc"] = support["roc_auc"]
+            row["t1_support_pr_auc"] = support["pr_auc"]
+            row["t1_support_precision_at_10%"] = support["top_k"]["10%"]["precision_at_k"]
         rows.append(row)
     pd.DataFrame(rows).to_csv(reports_dir / "model_comparison.csv", index=False)
     calibration_rows = []
@@ -91,7 +117,9 @@ def _write_training_report(reports_dir: Path, results: dict, split: dict, champi
         "first_cut": split["first_cut"],
         "second_cut": split["second_cut"],
         "time_column": split.get("time_column", split["scheme"]),
+        "t1_recency_cap": split.get("t1_recency_cap"),
         "champion_model": champion,
+        "selection_basis": selection_basis(results),
         "selection_rule": SELECTION_RULE,
         "model_metrics": results,
         "feature_ablation": ablation_results,
@@ -106,10 +134,16 @@ def _write_training_report(reports_dir: Path, results: dict, split: dict, champi
         f"- Размеры блоков: `{split['sizes']}`.",
         f"- Доля положительного класса по блокам: `{split.get('class_rates', {})}`.",
         f"- Временная координата: `{split.get('time_column')}`; границы разреза: `{split.get('first_cut')}`, `{split.get('second_cut')}`.",
-        f"- Чемпион: **{champion}**.",
+        f"- Чемпион: **{champion}** (метрики выбора: `{selection_basis(results)}`).",
         f"- Правило отбора: {SELECTION_RULE}.",
         f"- Доля положительного класса на блоке оценки: `{split.get('class_rates', {}).get('evaluation')}`. У постоянного скора precision близок к этой доле, поэтому каждую модель сравнивайте с `dummy_prior`.",
-        "- Сохранённая модель обучена только на блоке обучения и откалибрована только на блоке калибровки.",
+        (
+            "- Сохранённая модель обучена только на блоке обучения и откалибрована только на блоке калибровки."
+            if final_calibration["final_fit"] == "fit_block" else
+            f"- После выбора чемпион переобучен на всём train ({final_calibration['final_fit_rows']} строк) с теми же "
+            "гиперпараметрами. Метрики в таблицах относятся к модели с блока обучения. Изотоническая калибровка "
+            "построена на блоке калибровки, который теперь входит в обучение, поэтому `risk_score` оптимистичен."
+        ),
         "- Блок оценки также участвует в выборе чемпиона, поэтому метрика победителя слегка оптимистична.",
         "- `risk_rank` при инференсе — это порядок по сырому скору. Изотоническая калибровка не меняет порядок устройств и записывает только `risk_score`.",
         "",
@@ -126,6 +160,24 @@ def _write_training_report(reports_dir: Path, results: dict, split: dict, champi
             f"{k['5%']['precision_at_k']:.4f} | {k['5%']['recall_at_k']:.4f} | "
             f"{k['10%']['precision_at_k']:.4f} | {k['10%']['recall_at_k']:.4f} |"
         )
+    support_rows = [(name, m["t1_support_slice"]) for name, m in results.items() if m.get("t1_support_slice")]
+    if support_rows:
+        lines += [
+            "",
+            "## Срез, похожий на T+1",
+            "",
+            f"Строки блока оценки, у которых `{RECENCY_FEATURE}` не больше максимума на T+1 "
+            f"(`{split.get('t1_recency_cap')}`). Граница взята из признаков test, разметка test не читалась. "
+            "Чемпион выбирается по этой таблице.",
+            "",
+            "| Модель | Строк | Доля класса | ROC-AUC | PR-AUC | Precision@10% |",
+            "|---|---:|---:|---:|---:|---:|",
+        ]
+        for name, s in support_rows:
+            lines.append(
+                f"| {name} | {s['n']} | {s['positive_rate']:.4f} | {s['roc_auc']:.4f} | "
+                f"{s['pr_auc']:.4f} | {s['top_k']['10%']['precision_at_k']:.4f} |"
+            )
     lines += [
         "",
         "## Как читать метрики",
@@ -171,9 +223,12 @@ def run_training(
     catboost_verbose: int = 0,
     reports_dir: str = "reports",
     run_ablations: bool = True,
+    final_fit: str = "fit_block",
 ) -> dict:
     if not 0 < alert_rate <= 1:
         raise ValueError("alert_rate must be greater than 0 and at most 1")
+    if final_fit not in FINAL_FIT_SCOPES:
+        raise ValueError(f"final_fit must be one of {FINAL_FIT_SCOPES}")
 
     train_raw = read_snapshot_csv(train_path, role="train")
     train_df, train_diag = validate_snapshot(train_raw, role="train")
@@ -194,6 +249,20 @@ def run_training(
     fit_mask = split["fit"]
     cal_mask = split["calibration"]
     eval_mask = split["evaluation"]
+
+    test_df = None
+    test_diag = None
+    support_in_eval = None
+    if test_path:
+        test_raw = read_snapshot_csv(test_path, role="predict")
+        test_df, test_diag = validate_snapshot(test_raw, role="predict")
+        recency_cap = float(build_features(test_df)[RECENCY_FEATURE].max())
+        split["t1_recency_cap"] = recency_cap
+        support_in_eval = X.loc[eval_mask, RECENCY_FEATURE].le(recency_cap).to_numpy()
+        LOG.info(
+            "T+1 support slice: %d of %d evaluation rows with %s <= %.0f",
+            int(support_in_eval.sum()), int(eval_mask.sum()), RECENCY_FEATURE, recency_cap,
+        )
     LOG.info("Loaded %d rows; positive rate=%.4f", len(train_df), float(y.mean()))
     split["class_rates"] = {
         name: float(y[mask].mean())
@@ -220,6 +289,15 @@ def run_training(
             y[eval_mask], raw_eval, ids[eval_mask], calibrated_probabilities=score_eval,
         )
         metrics["calibrated"] = calibrator is not None
+        if support_in_eval is not None:
+            y_support = y[eval_mask][support_in_eval]
+            if np.unique(y_support).size == 2:
+                metrics["t1_support_slice"] = ranking_metrics(
+                    y_support, raw_eval[support_in_eval], ids[eval_mask][support_in_eval],
+                    calibrated_probabilities=score_eval[support_in_eval],
+                )
+            else:
+                LOG.warning("T+1 support slice has a single class; slice metrics skipped")
         LOG.info(
             "%s metrics: PR-AUC=%.4f ROC-AUC=%.4f Precision@10%%=%.4f",
             name, metrics["pr_auc"], metrics["roc_auc"], metrics["top_k"]["10%"]["precision_at_k"],
@@ -238,17 +316,38 @@ def run_training(
     champion = choose_champion(comparison)
     LOG.info("Selected champion: %s", champion)
 
-    # Keep the evaluation block untouched: the selected model is fitted only on
-    # the fit block and its calibrator only on the dedicated calibration block.
-    # Candidate selection still uses evaluation metrics, so the reported score
-    # has selection optimism; use rolling/nested validation for production.
-    final_model = candidate_models[champion]
-    final_calibrator = candidate_calibrators[champion]
+    # Candidate selection uses evaluation metrics, so the reported score has
+    # selection optimism; use rolling/nested validation for production.
+    if final_fit == "fit_block":
+        final_model = candidate_models[champion]
+        final_calibrator = candidate_calibrators[champion]
+        final_fit_mask = fit_mask
+    else:
+        # The oldest devices sit in the latest blocks; a fit-block model never
+        # sees ages above its maximum, which T+1 exceeds for a large share.
+        final_fit_mask = np.ones(len(y), dtype=bool)
+        LOG.info("Refitting champion %s on all %d training rows", champion, len(y))
+        final_model = make_candidate(
+            champion, X, seed=seed,
+            catboost_iterations=catboost_iterations,
+            catboost_depth=catboost_depth,
+            catboost_verbose=catboost_verbose,
+        )
+        fit_model(final_model, champion, X, y)
+        final_calibrator = None
+        if champion != "dummy_prior":
+            final_calibrator = fit_monotonic_calibrator(
+                predict_raw_probability(final_model, X.loc[cal_mask]), y[cal_mask],
+            )
+            LOG.warning("Calibration block is part of the final fit; risk_score calibration is in-sample")
     final_calibration_info = {
         "method": "isotonic" if final_calibrator is not None else "none",
         "calibration_rows": int(cal_mask.sum()),
         "calibrated": final_calibrator is not None,
-        "evaluation_block_used_for_fit_or_calibration": False,
+        "final_fit": final_fit,
+        "final_fit_rows": int(final_fit_mask.sum()),
+        "evaluation_block_used_for_fit_or_calibration": final_fit != "fit_block",
+        "calibration_in_sample": final_fit != "fit_block" and final_calibrator is not None,
     }
 
     # Ablations are always CatBoost on the same masks. They answer two questions
@@ -324,7 +423,7 @@ def run_training(
             "feature_count": int(X.shape[1]),
             "include_absolute_time": False,
             "selection_rule": SELECTION_RULE,
-            "final_fit_rows": int(fit_mask.sum()),
+            "final_fit_rows": int(final_fit_mask.sum()),
             "calibration_rows": int(cal_mask.sum()),
             "evaluation_rows": int(eval_mask.sum()),
             "final_calibration": final_calibration_info,
@@ -369,9 +468,7 @@ def run_training(
         "split_positive_rates": split["class_rates"],
     }
 
-    if test_path:
-        test_raw = read_snapshot_csv(test_path, role="predict")
-        test_df, test_diag = validate_snapshot(test_raw, role="predict")
+    if test_df is not None:
         snapshot_comparison = compare_snapshots(train_df, test_df)
         drift = diagnose_inference_drift(test_df, reference, artifact["training_ids"])
         _write_json(reports_path / "snapshot_comparison.json", snapshot_comparison)
@@ -397,6 +494,10 @@ def main(argv=None) -> int:
     parser.add_argument("--catboost-depth", type=int, default=6)
     parser.add_argument("--catboost-verbose", type=int, default=50, help="CatBoost log period. 0 is silent.")
     parser.add_argument("--skip-ablations", action="store_true")
+    parser.add_argument(
+        "--final-fit", choices=FINAL_FIT_SCOPES, default="fit_block",
+        help="Rows for the saved model: the fit block (as evaluated) or all training rows after selection.",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     LOG.info("Full-snapshot training. Run this in a terminal; CatBoost on ~300k rows takes a while.")
@@ -406,6 +507,7 @@ def main(argv=None) -> int:
         alert_rate=args.alert_rate, catboost_iterations=args.catboost_iterations,
         catboost_depth=args.catboost_depth, catboost_verbose=args.catboost_verbose,
         reports_dir=args.reports_dir, run_ablations=not args.skip_ablations,
+        final_fit=args.final_fit,
     )
     if args.sanity_scheme:
         sanity_dir = str(Path(args.reports_dir) / args.sanity_scheme)
@@ -423,11 +525,15 @@ def main(argv=None) -> int:
         result["sanity_champion"] = sanity["champion"]
         result["sanity_reports_dir"] = sanity_dir
     champion_metrics = result["comparison"][result["champion"]]
+    support_metrics = champion_metrics.get(SUPPORT_SLICE) or {}
     print(json.dumps({
         "champion": result["champion"],
+        "selection_basis": selection_basis(result["comparison"]),
+        "final_fit": args.final_fit,
         "validation_scheme": result["validation_scheme"],
         "precision_at_10": champion_metrics["top_k"]["10%"]["precision_at_k"],
         "pr_auc": champion_metrics["pr_auc"],
+        "t1_support_precision_at_10": support_metrics.get("top_k", {}).get("10%", {}).get("precision_at_k"),
         "model_path": result["model_path"],
         "reports_dir": args.reports_dir,
         "sanity_scheme": result.get("sanity_scheme"),
