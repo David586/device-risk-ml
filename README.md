@@ -21,7 +21,7 @@ pip install -e .
 
 ## 2. Что запустить
 
-Весь пайплайн одной командой: `make all` (EDA → обучение → инференс), тесты — `make test`. Пути переопределяются переменными: `make predict TEST=data/other.csv`.
+Весь пайплайн одной командой: `make all` (EDA → обучение → инференс), тесты — `make test`. Оба ждут `train_binar.csv` и `test_binar.csv` в корне проекта. Если CSV лежат в `data/`: `make all TRAIN=data/train_binar.csv TEST=data/test_binar.csv`.
 
 Те же шаги без `make`, по порядку. Первая команда только считает статистики. Вторая учит модели и пишет отчёты. Третья строит очередь алертов.
 
