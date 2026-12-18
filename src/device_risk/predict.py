@@ -68,9 +68,11 @@ def run_prediction(
     raw = read_snapshot_csv(input_path, role="predict")
     inference_df, validation_diag = validate_snapshot(raw, role="predict")
     X = build_features(inference_df)
-    expected = artifact["feature_names"]
-    if list(X.columns) != list(expected):
-        raise ValueError("Feature schema mismatch: current feature columns differ from the model artifact")
+    expected = list(artifact["feature_names"])
+    missing = [c for c in expected if c not in X.columns]
+    if missing:
+        raise ValueError(f"Feature schema mismatch: model artifact expects missing features {missing}")
+    X = X[expected]
 
     raw_score = predict_raw_probability(artifact["model"], X)
     score = apply_calibrator(artifact.get("calibrator"), raw_score)

@@ -127,6 +127,67 @@ def test_training_without_test_has_no_support_slice(tmp_path, train_frame):
     assert all("t1_support_slice" not in m for m in training["comparison"].values())
 
 
+def _t1_like_snapshot(frame: pd.DataFrame, seed: int) -> pd.DataFrame:
+    """Move every device to just after one more event, as the T+1 snapshot does."""
+    rng = np.random.default_rng(seed)
+    out = frame.drop(columns=["label"], errors="ignore").copy()
+    event_cols = [f"data{i}" for i in range(1, 16)]
+    for idx, row in out.iterrows():
+        free = [c for c in event_cols if row[c] == 0]
+        new_time = int(row["data16"]) + int(rng.integers(50, 400))
+        out.at[idx, free[0]] = new_time
+        out.at[idx, "data16"] = new_time + int(rng.integers(1, 90))
+    return out
+
+
+def test_history_from_test_trains_on_new_devices_without_reading_label(tmp_path, train_frame):
+    later = _t1_like_snapshot(train_frame, seed=1)
+    new_devices = _t1_like_snapshot(make_snapshot(300, seed=55, include_label=False, id_prefix="fresh"), seed=2)
+    test_frame = pd.concat([later, new_devices], ignore_index=True)
+    train_csv = tmp_path / "train.csv"
+    train_frame.to_csv(train_csv, index=False)
+
+    def train_with(test: pd.DataFrame, tag: str) -> tuple[dict, dict]:
+        test_csv = tmp_path / f"test_{tag}.csv"
+        test.to_csv(test_csv, index=False)
+        model_path = tmp_path / f"model_{tag}.joblib"
+        training = run_training(
+            str(train_csv), str(model_path), test_path=str(test_csv), history_from_test=True,
+            validation_scheme="temporal_data16", seed=5, catboost_iterations=10, catboost_depth=3,
+            reports_dir=str(tmp_path / f"reports_{tag}"), run_ablations=False,
+        )
+        return training, joblib.load(model_path)
+
+    training, artifact = train_with(test_frame.assign(label=0), "zero")
+    info = training["history_from_test"]
+    assert info["devices"] > 0
+    assert info["train_replay_check"]["events_replayed_share"] == 1.0
+    # Synthetic train labels do not follow the real rule; only the replay is checked here.
+    assert 0.0 <= info["train_replay_check"]["label_rule_agreement"] <= 1.0
+    assert training["selection_basis"] == "t1_mix"
+    for metrics in training["comparison"].values():
+        assert metrics["new_device_history_slice"]["n"] > 0
+    assert not {"flag18", "flag19", "add1", "add2"} & set(artifact["feature_names"])
+    assert artifact["metadata"]["history_rows"] == info["rows"]
+    report = (tmp_path / "reports_zero" / "analysis_results.md").read_text(encoding="utf-8")
+    assert "## История новых устройств T+1" in report
+
+    _, artifact_flipped = train_with(test_frame.assign(label=1), "one")
+    assert artifact_flipped["metadata"]["history_from_test"] == artifact["metadata"]["history_from_test"]
+
+    test_csv = tmp_path / "test_zero.csv"
+    out = tmp_path / "out.csv"
+    run_prediction(str(test_csv), str(tmp_path / "model_zero.joblib"), str(out), alert_rate=0.10)
+    assert len(pd.read_csv(out)) == len(test_frame)
+
+
+def test_history_from_test_requires_test_path(tmp_path, train_frame):
+    train_csv = tmp_path / "train.csv"
+    train_frame.to_csv(train_csv, index=False)
+    with pytest.raises(ValueError, match="history_from_test"):
+        run_training(str(train_csv), str(tmp_path / "m.joblib"), history_from_test=True)
+
+
 def test_test_label_does_not_change_predictions(tmp_path, train_frame, inference_frame):
     train_csv = tmp_path / "train.csv"
     model_path = tmp_path / "model.joblib"

@@ -19,6 +19,14 @@ import sklearn
 
 from .drift import build_drift_reference, compare_snapshots, diagnose_inference_drift
 from .features import build_features
+from .history import (
+    LABEL_HORIZON,
+    T1_MAX_GAP,
+    TIME_VARYING_FEATURES,
+    check_label_rule,
+    device_group_masks,
+    reconstruct_history,
+)
 from .io import read_snapshot_csv
 from .metrics import ranking_metrics
 from .models import (
@@ -42,33 +50,50 @@ PRECISION_MARGIN = 0.01
 # T+1 recency range show how the ranking transfers to that support.
 RECENCY_FEATURE = "last_event_delta"
 SUPPORT_SLICE = "t1_support_slice"
+HISTORY_SLICE = "new_device_history_slice"
+T1_MIX = "t1_mix"
 SELECTION_RULE = (
     "максимальный Precision@10% на срезе блока оценки, похожем на T+1 (если test передан), "
-    "иначе на всём блоке оценки; при равенстве решает PR-AUC; "
+    "иначе на всём блоке оценки; с историей новых устройств — среднее Precision@10% и PR-AUC "
+    "по срезу, похожему на T+1, и по отложенной истории новых устройств с весами их долей на T+1; "
+    "при равенстве решает PR-AUC; "
     "более простая модель остаётся, если отстаёт не больше чем на 1 процентный пункт Precision@10%"
 )
 FINAL_FIT_SCOPES = ("fit_block", "all")
 
 
-def selection_basis(comparison: dict) -> str:
-    """Use the T+1-like slice when every candidate has metrics on it."""
-    if all(comparison[name].get(SUPPORT_SLICE) for name in MODEL_NAMES):
+def selection_basis(comparison: dict, new_device_share: float | None = None) -> str:
+    """Use the T+1-like slices when every candidate has metrics on them."""
+    has_support = all(comparison[name].get(SUPPORT_SLICE) for name in MODEL_NAMES)
+    has_history = all(comparison[name].get(HISTORY_SLICE) for name in MODEL_NAMES)
+    if has_support and has_history and new_device_share is not None:
+        return T1_MIX
+    if has_support:
         return SUPPORT_SLICE
     return "evaluation"
 
 
-def choose_champion(comparison: dict) -> str:
-    """Pick the operating model. The margin is fixed before seeing scores."""
-    basis = selection_basis(comparison)
+def choose_champion(comparison: dict, new_device_share: float | None = None) -> str:
+    """Pick the operating model. The margin is fixed before seeing scores.
 
-    def block(name: str) -> dict:
-        return comparison[name][SUPPORT_SLICE] if basis == SUPPORT_SLICE else comparison[name]
+    With reconstructed history the T+1 queue mixes known and new devices, so
+    the score is the share-weighted average of the two T+1-like slices.
+    """
+    basis = selection_basis(comparison, new_device_share)
+
+    def blocks(name: str) -> list[tuple[float, dict]]:
+        if basis == T1_MIX:
+            share = float(new_device_share)
+            return [(1.0 - share, comparison[name][SUPPORT_SLICE]), (share, comparison[name][HISTORY_SLICE])]
+        if basis == SUPPORT_SLICE:
+            return [(1.0, comparison[name][SUPPORT_SLICE])]
+        return [(1.0, comparison[name])]
 
     def precision(name: str) -> float:
-        return float(block(name)["top_k"]["10%"]["precision_at_k"])
+        return sum(w * float(b["top_k"]["10%"]["precision_at_k"]) for w, b in blocks(name))
 
     def quality(name: str) -> tuple[float, float]:
-        return (precision(name), float(block(name)["pr_auc"]))
+        return (precision(name), sum(w * float(b["pr_auc"]) for w, b in blocks(name)))
 
     best = max(MODEL_NAMES, key=quality)
     best_precision = precision(best)
@@ -84,23 +109,34 @@ def _write_json(path: Path, payload: dict) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
 
 
-def _write_training_report(reports_dir: Path, results: dict, split: dict, champion: str, final_calibration: dict, ablation_results: list[dict]) -> None:
+def _write_training_report(
+    reports_dir: Path,
+    results: dict,
+    split: dict,
+    champion: str,
+    final_calibration: dict,
+    ablation_results: list[dict],
+    history_info: dict | None = None,
+) -> None:
     reports_dir.mkdir(parents=True, exist_ok=True)
+    new_device_share = history_info["new_device_share_t1"] if history_info else None
+    basis = selection_basis(results, new_device_share)
     rows = []
     for name, metrics in results.items():
         row = {"model": name}
-        row.update({k: v for k, v in metrics.items() if k not in {"top_k", "calibration_bins", "t1_support_slice"}})
+        row.update({k: v for k, v in metrics.items() if k not in {"top_k", "calibration_bins", SUPPORT_SLICE, HISTORY_SLICE}})
         for budget, values in metrics["top_k"].items():
             row[f"precision_at_{budget}"] = values["precision_at_k"]
             row[f"recall_at_{budget}"] = values["recall_at_k"]
             row[f"alerts_at_{budget}"] = values["alerts"]
-        support = metrics.get("t1_support_slice")
-        if support:
-            row["t1_support_n"] = support["n"]
-            row["t1_support_positive_rate"] = support["positive_rate"]
-            row["t1_support_roc_auc"] = support["roc_auc"]
-            row["t1_support_pr_auc"] = support["pr_auc"]
-            row["t1_support_precision_at_10%"] = support["top_k"]["10%"]["precision_at_k"]
+        for prefix, key in (("t1_support", SUPPORT_SLICE), ("new_device_history", HISTORY_SLICE)):
+            block = metrics.get(key)
+            if block:
+                row[f"{prefix}_n"] = block["n"]
+                row[f"{prefix}_positive_rate"] = block["positive_rate"]
+                row[f"{prefix}_roc_auc"] = block["roc_auc"]
+                row[f"{prefix}_pr_auc"] = block["pr_auc"]
+                row[f"{prefix}_precision_at_10%"] = block["top_k"]["10%"]["precision_at_k"]
         rows.append(row)
     pd.DataFrame(rows).to_csv(reports_dir / "model_comparison.csv", index=False)
     calibration_rows = []
@@ -119,11 +155,12 @@ def _write_training_report(reports_dir: Path, results: dict, split: dict, champi
         "time_column": split.get("time_column", split["scheme"]),
         "t1_recency_cap": split.get("t1_recency_cap"),
         "champion_model": champion,
-        "selection_basis": selection_basis(results),
+        "selection_basis": basis,
         "selection_rule": SELECTION_RULE,
         "model_metrics": results,
         "feature_ablation": ablation_results,
         "final_calibration": final_calibration,
+        "history_from_test": history_info,
     }
     _write_json(reports_dir / "training_summary.json", summary)
 
@@ -134,13 +171,13 @@ def _write_training_report(reports_dir: Path, results: dict, split: dict, champi
         f"- Размеры блоков: `{split['sizes']}`.",
         f"- Доля положительного класса по блокам: `{split.get('class_rates', {})}`.",
         f"- Временная координата: `{split.get('time_column')}`; границы разреза: `{split.get('first_cut')}`, `{split.get('second_cut')}`.",
-        f"- Чемпион: **{champion}** (метрики выбора: `{selection_basis(results)}`).",
+        f"- Чемпион: **{champion}** (метрики выбора: `{basis}`).",
         f"- Правило отбора: {SELECTION_RULE}.",
         f"- Доля положительного класса на блоке оценки: `{split.get('class_rates', {}).get('evaluation')}`. У постоянного скора precision близок к этой доле, поэтому каждую модель сравнивайте с `dummy_prior`.",
         (
             "- Сохранённая модель обучена только на блоке обучения и откалибрована только на блоке калибровки."
             if final_calibration["final_fit"] == "fit_block" else
-            f"- После выбора чемпион переобучен на всём train ({final_calibration['final_fit_rows']} строк) с теми же "
+            f"- После выбора чемпион переобучен на всех строках обучения ({final_calibration['final_fit_rows']} строк) с теми же "
             "гиперпараметрами. Метрики в таблицах относятся к модели с блока обучения. Изотоническая калибровка "
             "построена на блоке калибровки, который теперь входит в обучение, поэтому `risk_score` оптимистичен."
         ),
@@ -168,12 +205,36 @@ def _write_training_report(reports_dir: Path, results: dict, split: dict, champi
             "",
             f"Строки блока оценки, у которых `{RECENCY_FEATURE}` не больше максимума на T+1 "
             f"(`{split.get('t1_recency_cap')}`). Граница взята из признаков test, разметка test не читалась. "
-            "Чемпион выбирается по этой таблице.",
+            + (
+                "Чемпион выбирается по этой таблице." if basis == SUPPORT_SLICE else
+                "Эта таблица входит в выбор чемпиона вместе с историей новых устройств."
+            ),
             "",
             "| Модель | Строк | Доля класса | ROC-AUC | PR-AUC | Precision@10% |",
             "|---|---:|---:|---:|---:|---:|",
         ]
         for name, s in support_rows:
+            lines.append(
+                f"| {name} | {s['n']} | {s['positive_rate']:.4f} | {s['roc_auc']:.4f} | "
+                f"{s['pr_auc']:.4f} | {s['top_k']['10%']['precision_at_k']:.4f} |"
+            )
+    history_rows = [(name, m[HISTORY_SLICE]) for name, m in results.items() if m.get(HISTORY_SLICE)]
+    if history_rows and history_info:
+        lines += [
+            "",
+            "## История новых устройств T+1",
+            "",
+            f"Прошлые состояния устройств, которых нет в train, восстановлены по их строкам T+1: события не позже "
+            f"момента `событие + 1..{history_info['max_gap']}` оставлены, остальные убраны; метка — следующее новое "
+            f"событие в пределах {history_info['horizon']}. Колонка `label` из test не читалась. "
+            f"Блоки разбиты по устройствам. Восстановлено строк: {history_info['rows']} "
+            f"(устройств {history_info['devices']}, доля класса {history_info['positive_rate']:.4f}). "
+            f"Доля новых устройств на T+1: {history_info['new_device_share_t1']:.4f}.",
+            "",
+            "| Модель | Строк | Доля класса | ROC-AUC | PR-AUC | Precision@10% |",
+            "|---|---:|---:|---:|---:|---:|",
+        ]
+        for name, s in history_rows:
             lines.append(
                 f"| {name} | {s['n']} | {s['positive_rate']:.4f} | {s['roc_auc']:.4f} | "
                 f"{s['pr_auc']:.4f} | {s['top_k']['10%']['precision_at_k']:.4f} |"
@@ -202,6 +263,10 @@ def _write_training_report(reports_dir: Path, results: dict, split: dict, champi
     lines += [
         "",
         "Абляция абсолютного времени добавляет сырые `data16`, `data18`, `data17` и сумму `data16 + data17`. Прирост там означает, что модель использует часы среза T. Эти часы сдвигаются у каждого сохранившегося устройства на T+1, поэтому такой прирост в отгружаемую модель не берётся.",
+        *(
+            ["", "С историей новых устройств `flag18`, `flag19`, `add1` и `add2` в модель не входят: у одного устройства они меняются между срезами, и для прошлого состояния их не восстановить."]
+            if history_info else []
+        ),
         "",
         "## Оговорка по калибровке",
         "",
@@ -224,17 +289,17 @@ def run_training(
     reports_dir: str = "reports",
     run_ablations: bool = True,
     final_fit: str = "fit_block",
+    history_from_test: bool = False,
 ) -> dict:
     if not 0 < alert_rate <= 1:
         raise ValueError("alert_rate must be greater than 0 and at most 1")
     if final_fit not in FINAL_FIT_SCOPES:
         raise ValueError(f"final_fit must be one of {FINAL_FIT_SCOPES}")
+    if history_from_test and not test_path:
+        raise ValueError("history_from_test requires test_path")
 
     train_raw = read_snapshot_csv(train_path, role="train")
     train_df, train_diag = validate_snapshot(train_raw, role="train")
-    y = train_df[LABEL_COL].to_numpy(dtype=int)
-    X = build_features(train_df)
-    ids = train_df["id"].astype(str).to_numpy()
 
     if validation_scheme == "temporal_data16":
         split = temporal_three_way_split(train_df, time_col="data16")
@@ -246,16 +311,63 @@ def run_training(
     else:
         raise ValueError("validation_scheme must be temporal_data16, temporal_reference, or stratified")
 
-    fit_mask = split["fit"]
-    cal_mask = split["calibration"]
-    eval_mask = split["evaluation"]
-
     test_df = None
     test_diag = None
-    support_in_eval = None
+    history_info = None
+    model_df = train_df
+    n_history = 0
+    history_masks = None
     if test_path:
         test_raw = read_snapshot_csv(test_path, role="predict")
         test_df, test_diag = validate_snapshot(test_raw, role="predict")
+    if history_from_test:
+        train_ids = set(train_df["id"].astype(str))
+        is_new = ~test_df["id"].astype(str).isin(train_ids)
+        rule_check = check_label_rule(train_df, test_df)
+        LOG.info("Replay of train from T+1 rows: %s", rule_check)
+        # Devices already in train contribute their labeled T row; replaying
+        # their history from T+1 would copy the train label into fit blocks.
+        history = reconstruct_history(test_df.loc[is_new], seed=seed)
+        if history.empty or history[LABEL_COL].nunique() < 2:
+            raise ValueError("Reconstructed history of new devices is empty or has a single class")
+        history_masks = device_group_masks(history["id"], seed=seed)
+        for block, mask in history_masks.items():
+            if np.unique(history.loc[mask, LABEL_COL]).size < 2:
+                raise ValueError(f"History {block} block has a single class")
+        n_history = len(history)
+        model_df = pd.concat([train_df, history[train_df.columns]], ignore_index=True)
+        history_info = {
+            "rows": int(n_history),
+            "devices": int(history["id"].nunique()),
+            "positive_rate": float(history[LABEL_COL].mean()),
+            "horizon": LABEL_HORIZON,
+            "max_gap": T1_MAX_GAP,
+            "new_device_share_t1": float(is_new.mean()),
+            "block_sizes": {block: int(mask.sum()) for block, mask in history_masks.items()},
+            "block_positive_rates": {
+                block: float(history.loc[mask, LABEL_COL].mean()) for block, mask in history_masks.items()
+            },
+            "dropped_time_varying_features": list(TIME_VARYING_FEATURES),
+            "train_replay_check": rule_check,
+        }
+        LOG.info("History blocks: %s", history_info["block_sizes"])
+
+    y = model_df[LABEL_COL].to_numpy(dtype=int)
+    ids = model_df["id"].astype(str).to_numpy()
+    X = build_features(model_df)
+    if history_from_test:
+        X = X.drop(columns=list(TIME_VARYING_FEATURES))
+
+    no_history = np.zeros(n_history, dtype=bool)
+    no_train = np.zeros(len(train_df), dtype=bool)
+    fit_mask = np.concatenate([split["fit"], history_masks["fit"] if history_masks else no_history])
+    cal_mask = np.concatenate([split["calibration"], history_masks["calibration"] if history_masks else no_history])
+    # Headline metrics stay on train rows so they compare with runs without history.
+    eval_mask = np.concatenate([split["evaluation"], no_history])
+    history_eval_mask = np.concatenate([no_train, history_masks["evaluation"]]) if history_masks else None
+
+    support_in_eval = None
+    if test_df is not None:
         recency_cap = float(build_features(test_df)[RECENCY_FEATURE].max())
         split["t1_recency_cap"] = recency_cap
         support_in_eval = X.loc[eval_mask, RECENCY_FEATURE].le(recency_cap).to_numpy()
@@ -263,9 +375,13 @@ def run_training(
             "T+1 support slice: %d of %d evaluation rows with %s <= %.0f",
             int(support_in_eval.sum()), int(eval_mask.sum()), RECENCY_FEATURE, recency_cap,
         )
-    LOG.info("Loaded %d rows; positive rate=%.4f", len(train_df), float(y.mean()))
+    LOG.info("Loaded %d train rows; positive rate=%.4f", len(train_df), float(train_df[LABEL_COL].mean()))
     split["class_rates"] = {
         name: float(y[mask].mean())
+        for name, mask in (("fit", fit_mask), ("calibration", cal_mask), ("evaluation", eval_mask))
+    }
+    split["sizes"] = {
+        name: int(mask.sum())
         for name, mask in (("fit", fit_mask), ("calibration", cal_mask), ("evaluation", eval_mask))
     }
     LOG.info("Split sizes: %s", split["sizes"])
@@ -298,6 +414,17 @@ def run_training(
                 )
             else:
                 LOG.warning("T+1 support slice has a single class; slice metrics skipped")
+        if history_eval_mask is not None:
+            raw_history = predict_raw_probability(model, frame.loc[history_eval_mask])
+            metrics[HISTORY_SLICE] = ranking_metrics(
+                y[history_eval_mask], raw_history, ids[history_eval_mask],
+                calibrated_probabilities=apply_calibrator(calibrator, raw_history),
+            )
+            LOG.info(
+                "%s new-device history: PR-AUC=%.4f ROC-AUC=%.4f Precision@10%%=%.4f",
+                name, metrics[HISTORY_SLICE]["pr_auc"], metrics[HISTORY_SLICE]["roc_auc"],
+                metrics[HISTORY_SLICE]["top_k"]["10%"]["precision_at_k"],
+            )
         LOG.info(
             "%s metrics: PR-AUC=%.4f ROC-AUC=%.4f Precision@10%%=%.4f",
             name, metrics["pr_auc"], metrics["roc_auc"], metrics["top_k"]["10%"]["precision_at_k"],
@@ -313,8 +440,9 @@ def run_training(
         candidate_calibrators[name] = calibrator
         comparison[name] = metrics
 
-    champion = choose_champion(comparison)
-    LOG.info("Selected champion: %s", champion)
+    new_device_share = history_info["new_device_share_t1"] if history_info else None
+    champion = choose_champion(comparison, new_device_share)
+    LOG.info("Selected champion: %s (basis: %s)", champion, selection_basis(comparison, new_device_share))
 
     # Candidate selection uses evaluation metrics, so the reported score has
     # selection optimism; use rolling/nested validation for production.
@@ -358,10 +486,13 @@ def run_training(
     if run_ablations:
         catboost_precision = comparison["catboost"]["top_k"]["10%"]["precision_at_k"]
         catboost_pr = comparison["catboost"]["pr_auc"]
+        absolute_time_frame = build_features(model_df, include_absolute_time=True)
+        if history_from_test:
+            absolute_time_frame = absolute_time_frame.drop(columns=list(TIME_VARYING_FEATURES))
         variants: list[tuple[str, pd.DataFrame, str]] = [
             (
                 "catboost_with_absolute_time",
-                build_features(train_df, include_absolute_time=True),
+                absolute_time_frame,
                 "snapshot_time,power_on_time,data17,data17_negative,snapshot_reference",
             ),
             (
@@ -369,12 +500,13 @@ def run_training(
                 X.drop(columns=["device_age", "device_age_negative"]),
                 "device_age,device_age_negative",
             ),
-            (
+        ]
+        if "add1" in X.columns:
+            variants.append((
                 "catboost_without_add1",
                 X.drop(columns=["add1", "add1_signed_log", "add1_is_zero"]),
                 "add1,add1_signed_log,add1_is_zero",
-            ),
-        ]
+            ))
         for experiment, frame, changed in variants:
             _, _, ablation_metrics = _fit_and_score("catboost", frame)
             ablation_results.append({
@@ -419,9 +551,11 @@ def run_training(
             "created_at_utc": datetime.now(timezone.utc).isoformat(),
             "seed": int(seed),
             "rows": int(len(train_df)),
+            "history_rows": int(n_history),
             "positive_rate": float(y.mean()),
             "feature_count": int(X.shape[1]),
             "include_absolute_time": False,
+            "history_from_test": history_info,
             "selection_rule": SELECTION_RULE,
             "final_fit_rows": int(final_fit_mask.sum()),
             "calibration_rows": int(cal_mask.sum()),
@@ -454,12 +588,16 @@ def run_training(
             reports_path / "feature_importance.csv", index=False
         )
 
-    _write_training_report(reports_path, comparison, split, champion, final_calibration_info, ablation_results)
+    _write_training_report(
+        reports_path, comparison, split, champion, final_calibration_info, ablation_results, history_info,
+    )
     _write_json(reports_path / "training_input_diagnostics.json", train_diag.__dict__)
 
     result = {
         "model_path": str(model_path),
         "champion": champion,
+        "selection_basis": selection_basis(comparison, new_device_share),
+        "history_from_test": history_info,
         "positive_rate": float(y.mean()),
         "comparison": comparison,
         "feature_ablation": ablation_results,
@@ -498,6 +636,10 @@ def main(argv=None) -> int:
         "--final-fit", choices=FINAL_FIT_SCOPES, default="fit_block",
         help="Rows for the saved model: the fit block (as evaluated) or all training rows after selection.",
     )
+    parser.add_argument(
+        "--history-from-test", action="store_true",
+        help="Add labeled past states of new T+1 devices replayed from --test features (test label is never read).",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     LOG.info("Full-snapshot training. Run this in a terminal; CatBoost on ~300k rows takes a while.")
@@ -507,7 +649,7 @@ def main(argv=None) -> int:
         alert_rate=args.alert_rate, catboost_iterations=args.catboost_iterations,
         catboost_depth=args.catboost_depth, catboost_verbose=args.catboost_verbose,
         reports_dir=args.reports_dir, run_ablations=not args.skip_ablations,
-        final_fit=args.final_fit,
+        final_fit=args.final_fit, history_from_test=args.history_from_test,
     )
     if args.sanity_scheme:
         sanity_dir = str(Path(args.reports_dir) / args.sanity_scheme)
@@ -526,14 +668,17 @@ def main(argv=None) -> int:
         result["sanity_reports_dir"] = sanity_dir
     champion_metrics = result["comparison"][result["champion"]]
     support_metrics = champion_metrics.get(SUPPORT_SLICE) or {}
+    history_metrics = champion_metrics.get(HISTORY_SLICE) or {}
     print(json.dumps({
         "champion": result["champion"],
-        "selection_basis": selection_basis(result["comparison"]),
+        "selection_basis": result["selection_basis"],
         "final_fit": args.final_fit,
         "validation_scheme": result["validation_scheme"],
         "precision_at_10": champion_metrics["top_k"]["10%"]["precision_at_k"],
         "pr_auc": champion_metrics["pr_auc"],
         "t1_support_precision_at_10": support_metrics.get("top_k", {}).get("10%", {}).get("precision_at_k"),
+        "new_device_history_precision_at_10": history_metrics.get("top_k", {}).get("10%", {}).get("precision_at_k"),
+        "new_device_history_pr_auc": history_metrics.get("pr_auc"),
         "model_path": result["model_path"],
         "reports_dir": args.reports_dir,
         "sanity_scheme": result.get("sanity_scheme"),
