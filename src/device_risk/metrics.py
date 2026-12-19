@@ -90,3 +90,70 @@ def ranking_metrics(y_true, scores, ids, alert_rates=(0.01, 0.05, 0.10, 0.20), c
         }
     result["top_k"] = by_budget
     return result
+
+
+def sample_share_mix(
+    known_indices: np.ndarray,
+    new_indices: np.ndarray,
+    *,
+    new_share: float,
+    seed: int,
+) -> np.ndarray:
+    """Draw a mixed index set with the T+1 known/new device shares."""
+    known_indices = np.asarray(known_indices)
+    new_indices = np.asarray(new_indices)
+    if known_indices.size == 0 or new_indices.size == 0:
+        raise ValueError("Both known and new index sets must be non-empty")
+    if not 0 < float(new_share) < 1:
+        raise ValueError("new_share must be between 0 and 1")
+    rng = np.random.default_rng(seed)
+    target_new = int(round(known_indices.size * float(new_share) / (1.0 - float(new_share))))
+    if target_new <= new_indices.size:
+        chosen_new = rng.choice(new_indices, size=max(target_new, 1), replace=False)
+        chosen_known = known_indices
+    else:
+        chosen_new = new_indices
+        target_known = int(round(new_indices.size * (1.0 - float(new_share)) / float(new_share)))
+        target_known = min(max(target_known, 1), known_indices.size)
+        chosen_known = rng.choice(known_indices, size=target_known, replace=False)
+    mixed = np.concatenate([np.asarray(chosen_known), np.asarray(chosen_new)])
+    mixed.sort()
+    return mixed
+
+
+def queue_group_breakdown(y_true, scores, ids, groups, *, alert_rate: float = 0.10) -> dict:
+    """Describe how a single Top-K queue spends its budget across groups."""
+    y = np.asarray(y_true, dtype=int)
+    s = np.asarray(scores, dtype=float)
+    ids = np.asarray(ids, dtype=str)
+    groups = np.asarray(groups)
+    if not (len(y) == len(s) == len(ids) == len(groups)):
+        raise ValueError("Queue arrays must have equal length")
+    _, order = rank_scores(s, ids)
+    k = top_k_count(len(y), alert_rate=alert_rate)
+    selected = np.zeros(len(y), dtype=bool)
+    if k:
+        selected[order[:k]] = True
+    breakdown = {}
+    for name in _unique_preserve_order(groups):
+        mask = groups == name
+        alerts = int((selected & mask).sum())
+        found = int(y[selected & mask].sum())
+        breakdown[str(name)] = {
+            "n": int(mask.sum()),
+            "alerts": alerts,
+            "alert_share_in_group": float(alerts / mask.sum()) if mask.any() else 0.0,
+            "alert_share_of_queue": float(alerts / k) if k else 0.0,
+            "precision_in_alerts": float(found / alerts) if alerts else 0.0,
+            "found_events": found,
+            "recall_in_group": float(found / y[mask].sum()) if y[mask].sum() else 0.0,
+        }
+    return {"k": int(k), "alert_rate": float(alert_rate), "groups": breakdown}
+
+
+def _unique_preserve_order(values: np.ndarray) -> list:
+    seen = []
+    for value in values.tolist():
+        if value not in seen:
+            seen.append(value)
+    return seen

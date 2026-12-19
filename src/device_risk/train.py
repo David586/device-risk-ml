@@ -28,7 +28,7 @@ from .history import (
     reconstruct_history,
 )
 from .io import read_snapshot_csv
-from .metrics import ranking_metrics
+from .metrics import queue_group_breakdown, ranking_metrics, sample_share_mix
 from .models import (
     apply_calibrator,
     fit_model,
@@ -51,12 +51,12 @@ PRECISION_MARGIN = 0.01
 RECENCY_FEATURE = "last_event_delta"
 SUPPORT_SLICE = "t1_support_slice"
 HISTORY_SLICE = "new_device_history_slice"
-T1_MIX = "t1_mix"
+GLOBAL_QUEUE = "t1_global_queue"
 SELECTION_RULE = (
     "максимальный Precision@10% на срезе блока оценки, похожем на T+1 (если test передан), "
-    "иначе на всём блоке оценки; с историей новых устройств — среднее Precision@10% и PR-AUC "
-    "по срезу, похожему на T+1, и по отложенной истории новых устройств с весами их долей на T+1; "
-    "при равенстве решает PR-AUC; "
+    "иначе на всём блоке оценки; с историей новых устройств — Precision@10% одной общей очереди, "
+    "куда входят известные устройства среза, похожего на T+1, и отложенная история новых устройств "
+    "в долях парка T+1; при равенстве решает PR-AUC той же очереди; "
     "более простая модель остаётся, если отстаёт не больше чем на 1 процентный пункт Precision@10%"
 )
 FINAL_FIT_SCOPES = ("fit_block", "all")
@@ -66,8 +66,9 @@ def selection_basis(comparison: dict, new_device_share: float | None = None) -> 
     """Use the T+1-like slices when every candidate has metrics on them."""
     has_support = all(comparison[name].get(SUPPORT_SLICE) for name in MODEL_NAMES)
     has_history = all(comparison[name].get(HISTORY_SLICE) for name in MODEL_NAMES)
-    if has_support and has_history and new_device_share is not None:
-        return T1_MIX
+    has_global = all(comparison[name].get(GLOBAL_QUEUE) for name in MODEL_NAMES)
+    if has_support and has_history and has_global and new_device_share is not None:
+        return GLOBAL_QUEUE
     if has_support:
         return SUPPORT_SLICE
     return "evaluation"
@@ -76,24 +77,24 @@ def selection_basis(comparison: dict, new_device_share: float | None = None) -> 
 def choose_champion(comparison: dict, new_device_share: float | None = None) -> str:
     """Pick the operating model. The margin is fixed before seeing scores.
 
-    With reconstructed history the T+1 queue mixes known and new devices, so
-    the score is the share-weighted average of the two T+1-like slices.
+    With reconstructed history the T+1 queue is one ranked list, so the
+    champion is chosen by Precision@10% of that mixed queue.
     """
     basis = selection_basis(comparison, new_device_share)
 
-    def blocks(name: str) -> list[tuple[float, dict]]:
-        if basis == T1_MIX:
-            share = float(new_device_share)
-            return [(1.0 - share, comparison[name][SUPPORT_SLICE]), (share, comparison[name][HISTORY_SLICE])]
+    def block(name: str) -> dict:
+        if basis == GLOBAL_QUEUE:
+            return comparison[name][GLOBAL_QUEUE]
         if basis == SUPPORT_SLICE:
-            return [(1.0, comparison[name][SUPPORT_SLICE])]
-        return [(1.0, comparison[name])]
+            return comparison[name][SUPPORT_SLICE]
+        return comparison[name]
 
     def precision(name: str) -> float:
-        return sum(w * float(b["top_k"]["10%"]["precision_at_k"]) for w, b in blocks(name))
+        return float(block(name)["top_k"]["10%"]["precision_at_k"])
 
     def quality(name: str) -> tuple[float, float]:
-        return (precision(name), sum(w * float(b["pr_auc"]) for w, b in blocks(name)))
+        chosen = block(name)
+        return (precision(name), float(chosen["pr_auc"]))
 
     best = max(MODEL_NAMES, key=quality)
     best_precision = precision(best)
@@ -124,12 +125,19 @@ def _write_training_report(
     rows = []
     for name, metrics in results.items():
         row = {"model": name}
-        row.update({k: v for k, v in metrics.items() if k not in {"top_k", "calibration_bins", SUPPORT_SLICE, HISTORY_SLICE}})
+        row.update({
+            k: v for k, v in metrics.items()
+            if k not in {"top_k", "calibration_bins", SUPPORT_SLICE, HISTORY_SLICE, GLOBAL_QUEUE}
+        })
         for budget, values in metrics["top_k"].items():
             row[f"precision_at_{budget}"] = values["precision_at_k"]
             row[f"recall_at_{budget}"] = values["recall_at_k"]
             row[f"alerts_at_{budget}"] = values["alerts"]
-        for prefix, key in (("t1_support", SUPPORT_SLICE), ("new_device_history", HISTORY_SLICE)):
+        for prefix, key in (
+            ("t1_support", SUPPORT_SLICE),
+            ("new_device_history", HISTORY_SLICE),
+            ("t1_global_queue", GLOBAL_QUEUE),
+        ):
             block = metrics.get(key)
             if block:
                 row[f"{prefix}_n"] = block["n"]
@@ -137,6 +145,10 @@ def _write_training_report(
                 row[f"{prefix}_roc_auc"] = block["roc_auc"]
                 row[f"{prefix}_pr_auc"] = block["pr_auc"]
                 row[f"{prefix}_precision_at_10%"] = block["top_k"]["10%"]["precision_at_k"]
+                row[f"{prefix}_recall_at_10%"] = block["top_k"]["10%"]["recall_at_k"]
+                row[f"{prefix}_found_at_10%"] = int(round(
+                    block["top_k"]["10%"]["precision_at_k"] * block["top_k"]["10%"]["k"]
+                ))
         rows.append(row)
     pd.DataFrame(rows).to_csv(reports_dir / "model_comparison.csv", index=False)
     calibration_rows = []
@@ -152,6 +164,11 @@ def _write_training_report(
         "split_positive_rates": split.get("class_rates", {}),
         "first_cut": split["first_cut"],
         "second_cut": split["second_cut"],
+        "eval_cut": split.get("eval_cut"),
+        "eval_start": split.get("eval_start"),
+        "purge_horizon": split.get("purge_horizon", 0),
+        "matured_until": split.get("matured_until"),
+        "embargo_rows": split.get("embargo_rows", 0),
         "time_column": split.get("time_column", split["scheme"]),
         "t1_recency_cap": split.get("t1_recency_cap"),
         "champion_model": champion,
@@ -171,15 +188,23 @@ def _write_training_report(
         f"- Размеры блоков: `{split['sizes']}`.",
         f"- Доля положительного класса по блокам: `{split.get('class_rates', {})}`.",
         f"- Временная координата: `{split.get('time_column')}`; границы разреза: `{split.get('first_cut')}`, `{split.get('second_cut')}`.",
+        (
+            f"- Purge: горизонт `{split.get('purge_horizon')}`, метки обучения и калибровки созревают не позже `{split.get('matured_until')}`, "
+            f"оценка начинается с `{split.get('eval_start')}`, в embargo `{split.get('embargo_rows', 0)}` строк. "
+            "В обучение блока fit не входят метки, которые к началу оценки ещё не могли быть известны."
+            if split.get("purge_horizon") else
+            "- Purge по горизонту метки для этой схемы не применялся."
+        ),
         f"- Чемпион: **{champion}** (метрики выбора: `{basis}`).",
         f"- Правило отбора: {SELECTION_RULE}.",
         f"- Доля положительного класса на блоке оценки: `{split.get('class_rates', {}).get('evaluation')}`. У постоянного скора precision близок к этой доле, поэтому каждую модель сравнивайте с `dummy_prior`.",
         (
             "- Сохранённая модель обучена только на блоке обучения и откалибрована только на блоке калибровки."
             if final_calibration["final_fit"] == "fit_block" else
-            f"- После выбора чемпион переобучен на всех строках обучения ({final_calibration['final_fit_rows']} строк) с теми же "
-            "гиперпараметрами. Метрики в таблицах относятся к модели с блока обучения. Изотоническая калибровка "
-            "построена на блоке калибровки, который теперь входит в обучение, поэтому `risk_score` оптимистичен."
+            f"- После выбора чемпион переобучен на {final_calibration['final_fit_rows']} строках без блока калибровки. "
+            "Метрики в таблицах относятся к модели с блока обучения. Изотоническая калибровка построена на отложенном "
+            "блоке калибровки, который в финальное обучение не входит. `risk_score` всё равно нельзя читать как вероятность T+1: "
+            "калибровка видела только proxy-выборку. Решение принимается по `risk_rank`."
         ),
         "- Блок оценки также участвует в выборе чемпиона, поэтому метрика победителя слегка оптимистична.",
         "- `risk_rank` при инференсе — это порядок по сырому скору. Изотоническая калибровка не меняет порядок устройств и записывает только `risk_score`.",
@@ -207,16 +232,18 @@ def _write_training_report(
             f"(`{split.get('t1_recency_cap')}`). Граница взята из признаков test, разметка test не читалась. "
             + (
                 "Чемпион выбирается по этой таблице." if basis == SUPPORT_SLICE else
-                "Эта таблица входит в выбор чемпиона вместе с историей новых устройств."
+                "Эта таблица — диагностика известных устройств. Чемпион выбирается по общей очереди T+1."
             ),
             "",
-            "| Модель | Строк | Доля класса | ROC-AUC | PR-AUC | Precision@10% |",
-            "|---|---:|---:|---:|---:|---:|",
+            "| Модель | Строк | Доля класса | ROC-AUC | PR-AUC | Precision@10% | Recall@10% | Найдено событий |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
         ]
         for name, s in support_rows:
+            found = int(round(s["top_k"]["10%"]["precision_at_k"] * s["top_k"]["10%"]["k"]))
             lines.append(
                 f"| {name} | {s['n']} | {s['positive_rate']:.4f} | {s['roc_auc']:.4f} | "
-                f"{s['pr_auc']:.4f} | {s['top_k']['10%']['precision_at_k']:.4f} |"
+                f"{s['pr_auc']:.4f} | {s['top_k']['10%']['precision_at_k']:.4f} | "
+                f"{s['top_k']['10%']['recall_at_k']:.4f} | {found} |"
             )
     history_rows = [(name, m[HISTORY_SLICE]) for name, m in results.items() if m.get(HISTORY_SLICE)]
     if history_rows and history_info:
@@ -224,26 +251,65 @@ def _write_training_report(
             "",
             "## История новых устройств T+1",
             "",
-            f"Прошлые состояния устройств, которых нет в train, восстановлены по их строкам T+1: события не позже "
-            f"момента `событие + 1..{history_info['max_gap']}` оставлены, остальные убраны; метка — следующее новое "
+            f"Прошлые состояния устройств, которых нет в train, восстановлены по их строкам T+1: в признаках остаются "
+            f"только события строго раньше момента `событие + 1..{history_info['max_gap']}`; метка — следующее новое "
             f"событие в пределах {history_info['horizon']}. Колонка `label` из test не читалась. "
-            f"Блоки разбиты по устройствам. Восстановлено строк: {history_info['rows']} "
+            f"Блоки разбиты по устройствам. В fit и calibration входят только состояния, чья метка созрела к началу оценки. "
+            f"Восстановлено строк: {history_info['rows']} "
             f"(устройств {history_info['devices']}, доля класса {history_info['positive_rate']:.4f}). "
-            f"Доля новых устройств на T+1: {history_info['new_device_share_t1']:.4f}.",
+            f"Доля новых устройств на T+1: {history_info['new_device_share_t1']:.4f}. "
+            "Это качество на прошлых состояниях новых устройств, не на срезе T+1.",
             "",
-            "| Модель | Строк | Доля класса | ROC-AUC | PR-AUC | Precision@10% |",
-            "|---|---:|---:|---:|---:|---:|",
+            "| Модель | Строк | Доля класса | ROC-AUC | PR-AUC | Precision@10% | Recall@10% | Найдено событий |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
         ]
         for name, s in history_rows:
+            found = int(round(s["top_k"]["10%"]["precision_at_k"] * s["top_k"]["10%"]["k"]))
             lines.append(
                 f"| {name} | {s['n']} | {s['positive_rate']:.4f} | {s['roc_auc']:.4f} | "
-                f"{s['pr_auc']:.4f} | {s['top_k']['10%']['precision_at_k']:.4f} |"
+                f"{s['pr_auc']:.4f} | {s['top_k']['10%']['precision_at_k']:.4f} | "
+                f"{s['top_k']['10%']['recall_at_k']:.4f} | {found} |"
             )
+    global_rows = [(name, m[GLOBAL_QUEUE]) for name, m in results.items() if m.get(GLOBAL_QUEUE)]
+    if global_rows:
+        lines += [
+            "",
+            "## Общая очередь, похожая на T+1",
+            "",
+            "Известные устройства среза, похожего на T+1, и отложенная история новых устройств смешаны "
+            "в долях парка T+1. Precision@10% считается по одной общей сортировке скора — так же, как строится боевая очередь. "
+            "Это proxy-оценка, не качество на настоящей разметке T+1.",
+            "",
+            "| Модель | Строк | Доля класса | ROC-AUC | PR-AUC | Precision@10% | Recall@10% | Найдено событий |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        for name, s in global_rows:
+            found = int(round(s["top_k"]["10%"]["precision_at_k"] * s["top_k"]["10%"]["k"]))
+            lines.append(
+                f"| {name} | {s['n']} | {s['positive_rate']:.4f} | {s['roc_auc']:.4f} | "
+                f"{s['pr_auc']:.4f} | {s['top_k']['10%']['precision_at_k']:.4f} | "
+                f"{s['top_k']['10%']['recall_at_k']:.4f} | {found} |"
+            )
+        champion_queue = results.get(champion, {}).get(GLOBAL_QUEUE, {}).get("queue_groups")
+        if champion_queue:
+            lines += [
+                "",
+                "Как чемпион делит бюджет общей очереди:",
+                "",
+                "| Группа | Строк | Алертов | Доля алертов в группе | Precision среди алертов | Recall в группе |",
+                "|---|---:|---:|---:|---:|---:|",
+            ]
+            for group_name, values in champion_queue["groups"].items():
+                lines.append(
+                    f"| {group_name} | {values['n']} | {values['alerts']} | "
+                    f"{values['alert_share_in_group']:.4f} | {values['precision_in_alerts']:.4f} | "
+                    f"{values['recall_in_group']:.4f} |"
+                )
     lines += [
         "",
         "## Как читать метрики",
         "",
-        "Precision@10% — рабочая метрика: бюджет проверки в этом запуске равен 10% парка. PR-AUC описывает ранжирование целиком. ROC-AUC — дополнительная метрика. Brier и ECE описывают откалиброванный скор. Порог 0.5 по этому скору не использовать.",
+        "Precision@10% — рабочая метрика: бюджет проверки в этом запуске равен 10% парка. Recall@10% и число найденных событий показывают, какую долю положительных строк очередь успевает забрать. PR-AUC описывает ранжирование целиком. ROC-AUC — дополнительная метрика. Brier и ECE описывают откалиброванный скор на proxy-выборке. Порог 0.5 по этому скору не использовать. Рабочее решение — `risk_rank` и `alert`.",
         "",
         "## Абляции признаков",
         "",
@@ -302,10 +368,10 @@ def run_training(
     train_df, train_diag = validate_snapshot(train_raw, role="train")
 
     if validation_scheme == "temporal_data16":
-        split = temporal_three_way_split(train_df, time_col="data16")
+        split = temporal_three_way_split(train_df, time_col="data16", purge_horizon=LABEL_HORIZON)
     elif validation_scheme == "temporal_reference":
         split_frame = train_df.assign(_validation_reference=train_df["data16"] + train_df["data17"])
-        split = temporal_three_way_split(split_frame, time_col="_validation_reference")
+        split = temporal_three_way_split(split_frame, time_col="_validation_reference", purge_horizon=LABEL_HORIZON)
     elif validation_scheme == "stratified":
         split = stratified_three_way_split(train_df, seed=seed)
     else:
@@ -314,9 +380,11 @@ def run_training(
     test_df = None
     test_diag = None
     history_info = None
+    history = None
     model_df = train_df
     n_history = 0
     history_masks = None
+    history_matured = None
     if test_path:
         test_raw = read_snapshot_csv(test_path, role="predict")
         test_df, test_diag = validate_snapshot(test_raw, role="predict")
@@ -331,9 +399,15 @@ def run_training(
         if history.empty or history[LABEL_COL].nunique() < 2:
             raise ValueError("Reconstructed history of new devices is empty or has a single class")
         history_masks = device_group_masks(history["id"], seed=seed)
+        eval_start = split.get("eval_start")
+        if eval_start is None:
+            history_matured = np.ones(len(history), dtype=bool)
+        else:
+            history_matured = history["data16"].to_numpy(dtype=float) + LABEL_HORIZON <= float(eval_start)
         for block, mask in history_masks.items():
-            if np.unique(history.loc[mask, LABEL_COL]).size < 2:
-                raise ValueError(f"History {block} block has a single class")
+            usable = mask if block == "evaluation" else (mask & history_matured)
+            if int(usable.sum()) < 20 or np.unique(history.loc[usable, LABEL_COL]).size < 2:
+                raise ValueError(f"History {block} block is too small or has a single class")
         n_history = len(history)
         model_df = pd.concat([train_df, history[train_df.columns]], ignore_index=True)
         history_info = {
@@ -344,6 +418,11 @@ def run_training(
             "max_gap": T1_MAX_GAP,
             "new_device_share_t1": float(is_new.mean()),
             "block_sizes": {block: int(mask.sum()) for block, mask in history_masks.items()},
+            "matured_block_sizes": {
+                "fit": int((history_masks["fit"] & history_matured).sum()),
+                "calibration": int((history_masks["calibration"] & history_matured).sum()),
+                "evaluation": int(history_masks["evaluation"].sum()),
+            },
             "block_positive_rates": {
                 block: float(history.loc[mask, LABEL_COL].mean()) for block, mask in history_masks.items()
             },
@@ -351,6 +430,7 @@ def run_training(
             "train_replay_check": rule_check,
         }
         LOG.info("History blocks: %s", history_info["block_sizes"])
+        LOG.info("Matured history blocks: %s", history_info["matured_block_sizes"])
 
     y = model_df[LABEL_COL].to_numpy(dtype=int)
     ids = model_df["id"].astype(str).to_numpy()
@@ -360,11 +440,19 @@ def run_training(
 
     no_history = np.zeros(n_history, dtype=bool)
     no_train = np.zeros(len(train_df), dtype=bool)
-    fit_mask = np.concatenate([split["fit"], history_masks["fit"] if history_masks else no_history])
-    cal_mask = np.concatenate([split["calibration"], history_masks["calibration"] if history_masks else no_history])
+    if history_masks is None:
+        history_fit = no_history
+        history_cal = no_history
+        history_eval = no_history
+    else:
+        history_fit = history_masks["fit"] & history_matured
+        history_cal = history_masks["calibration"] & history_matured
+        history_eval = history_masks["evaluation"]
+    fit_mask = np.concatenate([split["fit"], history_fit])
+    cal_mask = np.concatenate([split["calibration"], history_cal])
     # Headline metrics stay on train rows so they compare with runs without history.
     eval_mask = np.concatenate([split["evaluation"], no_history])
-    history_eval_mask = np.concatenate([no_train, history_masks["evaluation"]]) if history_masks else None
+    history_eval_mask = np.concatenate([no_train, history_eval]) if history_masks else None
 
     support_in_eval = None
     if test_df is not None:
@@ -375,6 +463,21 @@ def run_training(
             "T+1 support slice: %d of %d evaluation rows with %s <= %.0f",
             int(support_in_eval.sum()), int(eval_mask.sum()), RECENCY_FEATURE, recency_cap,
         )
+    mix_positions = None
+    mix_groups = None
+    new_device_share = float(is_new.mean()) if history_from_test else None
+    if support_in_eval is not None and history_eval_mask is not None and new_device_share is not None:
+        known_pos = np.flatnonzero(eval_mask)[support_in_eval]
+        new_pos = np.flatnonzero(history_eval_mask)
+        if known_pos.size and new_pos.size:
+            mix_positions = sample_share_mix(
+                known_pos, new_pos, new_share=new_device_share, seed=seed,
+            )
+            mix_groups = np.where(history_eval_mask[mix_positions], "new", "known")
+            LOG.info(
+                "T+1 global queue mix: %d rows (%d known, %d new)",
+                len(mix_positions), int((mix_groups == "known").sum()), int((mix_groups == "new").sum()),
+            )
     LOG.info("Loaded %d train rows; positive rate=%.4f", len(train_df), float(train_df[LABEL_COL].mean()))
     split["class_rates"] = {
         name: float(y[mask].mean())
@@ -425,6 +528,30 @@ def run_training(
                 name, metrics[HISTORY_SLICE]["pr_auc"], metrics[HISTORY_SLICE]["roc_auc"],
                 metrics[HISTORY_SLICE]["top_k"]["10%"]["precision_at_k"],
             )
+        if mix_positions is not None:
+            raw_mix = np.empty(len(mix_positions), dtype=float)
+            known_mix = mix_groups == "known"
+            eval_lookup = {int(pos): i for i, pos in enumerate(np.flatnonzero(eval_mask))}
+            history_lookup = {int(pos): i for i, pos in enumerate(np.flatnonzero(history_eval_mask))}
+            for i, pos in enumerate(mix_positions):
+                if known_mix[i]:
+                    raw_mix[i] = raw_eval[eval_lookup[int(pos)]]
+                else:
+                    raw_mix[i] = raw_history[history_lookup[int(pos)]]
+            score_mix = apply_calibrator(calibrator, raw_mix)
+            if np.unique(y[mix_positions]).size == 2:
+                metrics[GLOBAL_QUEUE] = ranking_metrics(
+                    y[mix_positions], raw_mix, ids[mix_positions], calibrated_probabilities=score_mix,
+                )
+                metrics[GLOBAL_QUEUE]["queue_groups"] = queue_group_breakdown(
+                    y[mix_positions], raw_mix, ids[mix_positions], mix_groups, alert_rate=0.10,
+                )
+                LOG.info(
+                    "%s global T+1 queue: PR-AUC=%.4f Precision@10%%=%.4f Recall@10%%=%.4f",
+                    name, metrics[GLOBAL_QUEUE]["pr_auc"],
+                    metrics[GLOBAL_QUEUE]["top_k"]["10%"]["precision_at_k"],
+                    metrics[GLOBAL_QUEUE]["top_k"]["10%"]["recall_at_k"],
+                )
         LOG.info(
             "%s metrics: PR-AUC=%.4f ROC-AUC=%.4f Precision@10%%=%.4f",
             name, metrics["pr_auc"], metrics["roc_auc"], metrics["top_k"]["10%"]["precision_at_k"],
@@ -440,7 +567,6 @@ def run_training(
         candidate_calibrators[name] = calibrator
         comparison[name] = metrics
 
-    new_device_share = history_info["new_device_share_t1"] if history_info else None
     champion = choose_champion(comparison, new_device_share)
     LOG.info("Selected champion: %s (basis: %s)", champion, selection_basis(comparison, new_device_share))
 
@@ -453,21 +579,26 @@ def run_training(
     else:
         # The oldest devices sit in the latest blocks; a fit-block model never
         # sees ages above its maximum, which T+1 exceeds for a large share.
-        final_fit_mask = np.ones(len(y), dtype=bool)
-        LOG.info("Refitting champion %s on all %d training rows", champion, len(y))
+        # Calibration rows stay out of the final fit so risk_score is not in-sample.
+        holdout_mask = cal_mask.copy()
+        if history is not None and history_masks is not None:
+            cal_history_ids = set(history.loc[history_masks["calibration"], "id"].astype(str))
+            holdout_mask[len(train_df):] |= history["id"].astype(str).isin(cal_history_ids).to_numpy()
+        final_fit_mask = ~holdout_mask
+        LOG.info("Refitting champion %s on %d rows, holding out calibration", champion, int(final_fit_mask.sum()))
         final_model = make_candidate(
             champion, X, seed=seed,
             catboost_iterations=catboost_iterations,
             catboost_depth=catboost_depth,
             catboost_verbose=catboost_verbose,
         )
-        fit_model(final_model, champion, X, y)
+        fit_model(final_model, champion, X.loc[final_fit_mask], y[final_fit_mask])
         final_calibrator = None
         if champion != "dummy_prior":
             final_calibrator = fit_monotonic_calibrator(
                 predict_raw_probability(final_model, X.loc[cal_mask]), y[cal_mask],
             )
-            LOG.warning("Calibration block is part of the final fit; risk_score calibration is in-sample")
+            LOG.info("Calibrated champion on the held-out calibration block")
     final_calibration_info = {
         "method": "isotonic" if final_calibrator is not None else "none",
         "calibration_rows": int(cal_mask.sum()),
@@ -475,7 +606,7 @@ def run_training(
         "final_fit": final_fit,
         "final_fit_rows": int(final_fit_mask.sum()),
         "evaluation_block_used_for_fit_or_calibration": final_fit != "fit_block",
-        "calibration_in_sample": final_fit != "fit_block" and final_calibrator is not None,
+        "calibration_in_sample": False,
     }
 
     # Ablations are always CatBoost on the same masks. They answer two questions
@@ -560,6 +691,7 @@ def run_training(
             "final_fit_rows": int(final_fit_mask.sum()),
             "calibration_rows": int(cal_mask.sum()),
             "evaluation_rows": int(eval_mask.sum()),
+            "embargo_rows": int(split.get("embargo_rows", 0)),
             "final_calibration": final_calibration_info,
             "python_version": platform.python_version(),
             "pandas_version": pd.__version__,
@@ -669,6 +801,7 @@ def main(argv=None) -> int:
     champion_metrics = result["comparison"][result["champion"]]
     support_metrics = champion_metrics.get(SUPPORT_SLICE) or {}
     history_metrics = champion_metrics.get(HISTORY_SLICE) or {}
+    global_metrics = champion_metrics.get(GLOBAL_QUEUE) or {}
     print(json.dumps({
         "champion": result["champion"],
         "selection_basis": result["selection_basis"],
@@ -679,6 +812,8 @@ def main(argv=None) -> int:
         "t1_support_precision_at_10": support_metrics.get("top_k", {}).get("10%", {}).get("precision_at_k"),
         "new_device_history_precision_at_10": history_metrics.get("top_k", {}).get("10%", {}).get("precision_at_k"),
         "new_device_history_pr_auc": history_metrics.get("pr_auc"),
+        "t1_global_precision_at_10": global_metrics.get("top_k", {}).get("10%", {}).get("precision_at_k"),
+        "t1_global_recall_at_10": global_metrics.get("top_k", {}).get("10%", {}).get("recall_at_k"),
         "model_path": result["model_path"],
         "reports_dir": args.reports_dir,
         "sanity_scheme": result.get("sanity_scheme"),

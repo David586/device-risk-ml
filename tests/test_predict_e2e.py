@@ -36,7 +36,14 @@ def test_train_predict_end_to_end_and_new_categories(tmp_path, train_frame, infe
     artifact = joblib.load(model_path)
     metadata = artifact["metadata"]
     assert metadata["final_calibration"]["evaluation_block_used_for_fit_or_calibration"] is False
-    assert metadata["final_fit_rows"] + metadata["calibration_rows"] + metadata["evaluation_rows"] == len(train_frame)
+    assert (
+        metadata["final_fit_rows"]
+        + metadata["calibration_rows"]
+        + metadata["evaluation_rows"]
+        + metadata["embargo_rows"]
+        == len(train_frame)
+    )
+    assert not any(name.endswith("_future") or name == "future_event_count" for name in artifact["feature_names"])
 
     result = run_prediction(str(test_csv), str(model_path), str(output_path), alert_rate=0.10)
     predictions = pd.read_csv(output_path)
@@ -101,10 +108,10 @@ def test_final_fit_all_uses_every_training_row(tmp_path, train_frame, inference_
     )
     artifact = joblib.load(model_path)
     calibration = artifact["metadata"]["final_calibration"]
-    assert artifact["metadata"]["final_fit_rows"] == len(train_frame)
+    assert artifact["metadata"]["final_fit_rows"] == len(train_frame) - artifact["metadata"]["calibration_rows"]
     assert calibration["final_fit"] == "all"
     assert calibration["evaluation_block_used_for_fit_or_calibration"] is True
-    assert calibration["calibration_in_sample"] is (training["champion"] != "dummy_prior")
+    assert calibration["calibration_in_sample"] is False
     run_prediction(str(test_csv), str(model_path), str(tmp_path / "out.csv"), alert_rate=0.10)
     assert len(pd.read_csv(tmp_path / "out.csv")) == len(inference_frame)
 
@@ -164,13 +171,17 @@ def test_history_from_test_trains_on_new_devices_without_reading_label(tmp_path,
     assert info["train_replay_check"]["events_replayed_share"] == 1.0
     # Synthetic train labels do not follow the real rule; only the replay is checked here.
     assert 0.0 <= info["train_replay_check"]["label_rule_agreement"] <= 1.0
-    assert training["selection_basis"] == "t1_mix"
+    assert training["selection_basis"] == "t1_global_queue"
     for metrics in training["comparison"].values():
         assert metrics["new_device_history_slice"]["n"] > 0
+        assert metrics["t1_global_queue"]["n"] > 0
+        assert "recall_at_k" in metrics["t1_global_queue"]["top_k"]["10%"]
     assert not {"flag18", "flag19", "add1", "add2"} & set(artifact["feature_names"])
+    assert not any(name.endswith("_future") or name == "future_event_count" for name in artifact["feature_names"])
     assert artifact["metadata"]["history_rows"] == info["rows"]
     report = (tmp_path / "reports_zero" / "analysis_results.md").read_text(encoding="utf-8")
     assert "## История новых устройств T+1" in report
+    assert "## Общая очередь, похожая на T+1" in report
 
     _, artifact_flipped = train_with(test_frame.assign(label=1), "one")
     assert artifact_flipped["metadata"]["history_from_test"] == artifact["metadata"]["history_from_test"]

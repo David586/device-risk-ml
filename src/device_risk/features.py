@@ -36,9 +36,10 @@ def build_features(raw: pd.DataFrame, *, include_absolute_time: bool = False) ->
     """Create model features from one snapshot.
 
     `id` and `label` are never copied into the feature matrix. A zero event
-    timestamp means the event is absent. Deltas are measured from data16 and
-    only for timestamps that are positive and not in the future; missing
-    deltas stay NaN.
+    timestamp means the event is absent. Only events strictly before data16
+    enter the features: the working label rule counts a new event at data16
+    itself, so an event at or after the snapshot is not yet known.
+    Deltas stay NaN when the event is absent or not strictly in the past.
 
     Absolute clocks are omitted by default. data16 and data18 move the whole
     fleet between T and T+1, and data17 does not keep the same relationship
@@ -66,31 +67,23 @@ def build_features(raw: pd.DataFrame, *, include_absolute_time: bool = False) ->
         X["snapshot_reference"] = data16 + data17
 
     deltas: list[pd.Series] = []
-    presence: list[pd.Series] = []
-    future: list[pd.Series] = []
     past: list[pd.Series] = []
     for col in EVENT_COLS:
         timestamp = pd.to_numeric(raw[col], errors="coerce").astype(float)
-        is_present = timestamp.notna() & timestamp.gt(0)
-        is_future = is_present & timestamp.gt(data16)
-        is_past_or_current = is_present & timestamp.le(data16)
-        delta = (data16 - timestamp).where(is_past_or_current)
+        is_past = timestamp.notna() & timestamp.gt(0) & timestamp.lt(data16)
+        delta = (data16 - timestamp).where(is_past)
 
-        X[f"{col}_present"] = is_present.astype("int8")
-        X[f"{col}_future"] = is_future.astype("int8")
+        X[f"{col}_present"] = is_past.astype("int8")
         X[f"{col}_delta"] = delta
-        presence.append(is_present.astype("int8"))
-        future.append(is_future.astype("int8"))
-        past.append(is_past_or_current.astype("int8"))
+        past.append(is_past.astype("int8"))
         deltas.append(delta)
 
     delta_frame = pd.concat(deltas, axis=1)
-    presence_frame = pd.concat(presence, axis=1)
-    future_frame = pd.concat(future, axis=1)
     past_frame = pd.concat(past, axis=1)
-    X["event_count"] = presence_frame.sum(axis=1)
-    X["past_event_count"] = past_frame.sum(axis=1)
-    X["future_event_count"] = future_frame.sum(axis=1)
+    past_count = past_frame.sum(axis=1)
+    # past_event_count stays as an alias so drift monitors keep a stable name.
+    X["event_count"] = past_count
+    X["past_event_count"] = past_count
     X["event_delta_min"] = delta_frame.min(axis=1, skipna=True)
     X["event_delta_max"] = delta_frame.max(axis=1, skipna=True)
     X["event_delta_mean"] = delta_frame.mean(axis=1, skipna=True)
@@ -114,6 +107,9 @@ def build_features(raw: pd.DataFrame, *, include_absolute_time: bool = False) ->
     leaked = forbidden.intersection(X.columns)
     if leaked:
         raise AssertionError(f"Forbidden columns entered feature matrix: {sorted(leaked)}")
+    future_cols = [c for c in X.columns if c.endswith("_future") or c == "future_event_count"]
+    if future_cols:
+        raise AssertionError(f"Future-event columns entered feature matrix: {future_cols}")
     return X
 
 

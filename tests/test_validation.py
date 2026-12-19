@@ -47,6 +47,13 @@ def test_large_share_of_negative_device_age_rejected(train_frame):
         validate_snapshot(broken, role="train")
 
 
+def test_event_at_or_after_snapshot_is_counted(train_frame):
+    broken = train_frame.copy()
+    broken.loc[0, "data1"] = broken.loc[0, "data16"]
+    _, diagnostics = validate_snapshot(broken, role="train")
+    assert diagnostics.future_event_rows >= 1
+
+
 def test_infinity_rejected(train_frame):
     broken = train_frame.copy()
     broken.loc[0, "add1"] = float("inf")
