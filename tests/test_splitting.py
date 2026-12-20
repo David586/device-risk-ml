@@ -18,6 +18,11 @@ def test_temporal_purge_keeps_only_matured_labels(train_frame):
     assert (assigned | split["embargo"]).all()
     assert time[split["fit"]].max() < time[split["calibration"]].min()
     assert time[split["calibration"]].max() < eval_start
+    fit_ids = set(train_frame.loc[split["fit"], "id"].astype(str))
+    cal_ids = set(train_frame.loc[split["calibration"], "id"].astype(str))
+    eval_ids = set(train_frame.loc[split["evaluation"], "id"].astype(str))
+    assert fit_ids.isdisjoint(eval_ids)
+    assert cal_ids.isdisjoint(eval_ids)
 
 
 def test_temporal_split_without_purge_covers_every_row(train_frame):

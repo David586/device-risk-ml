@@ -30,11 +30,14 @@ from .history import (
 )
 from .io import read_snapshot_csv
 from .metrics import (
+    assert_unique_device_queue,
     bootstrap_precision_delta,
     evaluate_queue_policy,
+    queue_composition,
     queue_group_breakdown,
     ranking_metrics,
     sample_share_mix,
+    select_latest_state_per_id,
 )
 from .models import (
     apply_calibrator,
@@ -59,12 +62,15 @@ RECENCY_FEATURE = "last_event_delta"
 SUPPORT_SLICE = "t1_support_slice"
 HISTORY_SLICE = "new_device_history_slice"
 GLOBAL_QUEUE = "t1_global_queue"
+GLOBAL_QUEUE_ROW_SAMPLE = "t1_global_queue_row_sample"
+QUEUE_STATE_RULE = "latest_reconstructed_data16"
 SELECTION_RULE = (
     "максимальный Precision@10% на срезе блока оценки, похожем на T+1 (если test передан), "
-    "иначе на всём блоке оценки; с историей новых устройств — Precision@10% одной общей очереди, "
-    "куда входят известные устройства среза, похожего на T+1, и отложенная история новых устройств "
-    "в долях парка T+1; при равенстве решает PR-AUC той же очереди; "
-    "более простая модель остаётся, если отстаёт не больше чем на 1 процентный пункт Precision@10%"
+    "иначе на всём блоке оценки; с историей новых устройств — Precision@10% одной общей очереди "
+    "уникальных устройств, куда входят известные устройства среза, похожего на T+1, и по одному "
+    "последнему допустимому состоянию отложенных новых устройств в долях парка T+1; при равенстве "
+    "решает PR-AUC той же очереди; более простая модель остаётся, если отстаёт не больше чем на "
+    "1 процентный пункт Precision@10%"
 )
 FINAL_FIT_SCOPES = ("fit_block", "all")
 BOOTSTRAP_ROUNDS = 1000
@@ -202,6 +208,7 @@ def _model_stability(
     mix_positions: np.ndarray | None,
     candidate_scores: dict[str, dict],
     seed: int,
+    row_sample_positions: np.ndarray | None = None,
 ) -> dict | None:
     left, right = STABILITY_MODELS
     if left not in candidate_scores or right not in candidate_scores:
@@ -241,6 +248,11 @@ def _model_stability(
         add_slice("new_device_history_slice", history_eval_mask, "history", cluster_by_id=True)
     if mix_positions is not None:
         add_slice("t1_global_queue", mix_positions, "mix", cluster_by_id=True, index_is_positions=True)
+    if row_sample_positions is not None:
+        add_slice(
+            "t1_global_queue_row_sample", row_sample_positions, "mix_row_sample",
+            cluster_by_id=True, index_is_positions=True,
+        )
     if not slices:
         return None
     return {
@@ -304,7 +316,9 @@ def _write_training_report(
         row = {"model": name}
         row.update({
             k: v for k, v in metrics.items()
-            if k not in {"top_k", "calibration_bins", SUPPORT_SLICE, HISTORY_SLICE, GLOBAL_QUEUE}
+            if k not in {
+                "top_k", "calibration_bins", SUPPORT_SLICE, HISTORY_SLICE, GLOBAL_QUEUE, GLOBAL_QUEUE_ROW_SAMPLE,
+            }
         })
         for budget, values in metrics["top_k"].items():
             row[f"precision_at_{budget}"] = values["precision_at_k"]
@@ -359,6 +373,7 @@ def _write_training_report(
         "fit_provenance": extras.get("fit_provenance"),
         "model_stability": extras.get("model_stability"),
         "queue_policies": extras.get("queue_policies"),
+        "queue_construction": extras.get("queue_construction"),
     }
     _write_json(reports_dir / "training_summary.json", summary)
 
@@ -491,17 +506,34 @@ def _write_training_report(
                 f"{s['top_k']['10%']['recall_at_k']:.4f} | {found} |"
             )
     global_rows = [(name, m[GLOBAL_QUEUE]) for name, m in results.items() if m.get(GLOBAL_QUEUE)]
+    queue_construction = extras.get("queue_construction") or {}
     if global_rows:
+        unique_queue = queue_construction.get("unique_device_queue") or {}
         lines += [
             "",
             "## Общая очередь, похожая на T+1",
             "",
-            "Известные устройства среза, похожего на T+1, и отложенная история новых устройств смешаны "
-            "в долях парка T+1. Берутся все известные строки среза. Число состояний новых устройств: "
-            "`round(N_known * p_new / (1 - p_new))`. Лишние evaluation-состояния остаются только "
-            "в отдельной оценке новых устройств и в общую очередь не входят. "
+            "Основной сценарий — очередь уникальных устройств. Берутся все известные устройства среза, "
+            "похожего на T+1. Для каждого отложенного нового устройства остаётся одно последнее допустимое "
+            f"реконструированное состояние (`{QUEUE_STATE_RULE}`): максимальный `data16` среди evaluation-состояний "
+            "этого `id`. Метка, скор и качество модели в выборе состояния не участвуют. "
+            "Число новых устройств: `round(N_known * p_new / (1 - p_new))`. "
+            "Если уникальных новых устройств меньше цели, дубликаты не создаются: берутся все доступные "
+            "новые устройства и при необходимости уменьшается число известных. "
             "Precision@10% считается по одной общей сортировке скора — так же, как строится боевая очередь. "
-            "Это proxy-оценка, не качество на настоящей разметке T+1.",
+            "Это proxy-оценка на прошлых состояниях, не качество на настоящей разметке T+1. "
+            "Последнее реконструированное состояние всё ещё стоит раньше снимка T+1: после последнего "
+            "события устройства метка горизонта 365 в снимке не наблюдаема.",
+        ]
+        if unique_queue:
+            lines += [
+                "",
+                f"- строк в очереди: {unique_queue['rows']}; уникальных `id`: {unique_queue['unique_ids']};",
+                f"- известных устройств: {unique_queue['known_unique_ids']}; новых устройств: {unique_queue['new_unique_ids']};",
+                f"- доля новых строк: {unique_queue['new_row_share']:.4f}; доля новых устройств: {unique_queue['new_device_share']:.4f};",
+                f"- повторных `id`: {unique_queue['duplicate_id_rows']}.",
+            ]
+        lines += [
             "",
             "| Модель | Строк | Доля класса | ROC-AUC | PR-AUC | Precision@10% | Recall@10% | Найдено событий |",
             "|---|---:|---:|---:|---:|---:|---:|---:|",
@@ -527,6 +559,41 @@ def _write_training_report(
                     f"| {group_name} | {values['n']} | {values['alerts']} | "
                     f"{values['alert_share_in_group']:.4f} | {values['precision_in_alerts']:.4f} | "
                     f"{values['recall_in_group']:.4f} |"
+                )
+        row_sample_rows = [
+            (name, m[GLOBAL_QUEUE_ROW_SAMPLE]) for name, m in results.items() if m.get(GLOBAL_QUEUE_ROW_SAMPLE)
+        ]
+        row_sample_queue = queue_construction.get("row_sample_queue") or {}
+        if row_sample_rows:
+            lines += [
+                "",
+                "### Сравнение с прежней выборкой состояний",
+                "",
+                "Прежний сценарий выбирал evaluation-состояния новых устройств без возвращения по строкам "
+                "и не требовал уникальности `id`. Он сохранён только для сравнения с предыдущими результатами "
+                "и не используется при выборе чемпиона.",
+            ]
+            if row_sample_queue:
+                lines += [
+                    "",
+                    f"- строк: {row_sample_queue['rows']}; уникальных `id`: {row_sample_queue['unique_ids']};",
+                    f"- новых строк: {row_sample_queue['new_rows']}; уникальных новых `id`: {row_sample_queue['new_unique_ids']};",
+                    f"- доля новых строк: {row_sample_queue['new_row_share']:.4f}; "
+                    f"доля новых устройств: {row_sample_queue['new_device_share']:.4f};",
+                    f"- повторных `id`: {row_sample_queue['duplicate_id_rows']}.",
+                ]
+            lines += [
+                "",
+                "| Модель | Строк | Уникальных id | Precision@10% | Recall@10% | Найдено событий |",
+                "|---|---:|---:|---:|---:|---:|",
+            ]
+            for name, s in row_sample_rows:
+                found = int(round(s["top_k"]["10%"]["precision_at_k"] * s["top_k"]["10%"]["k"]))
+                unique_n = (s.get("queue_composition") or {}).get("unique_ids", s["n"])
+                lines.append(
+                    f"| {name} | {s['n']} | {unique_n} | "
+                    f"{s['top_k']['10%']['precision_at_k']:.4f} | "
+                    f"{s['top_k']['10%']['recall_at_k']:.4f} | {found} |"
                 )
     provenance = extras.get("fit_provenance")
     if provenance:
@@ -729,7 +796,20 @@ def run_training(
                 if eval_start is not None else 0
             ),
             "unmatured_calibration_rows": int((history_masks["calibration"] & ~history_matured).sum()),
+            "audit_rows_match_history": int(label_audit["rows"]) == int(len(history)),
         }
+        eval_history_ids = history.loc[history_masks["evaluation"], "id"].astype(str)
+        eval_state_counts = eval_history_ids.value_counts()
+        history_info["evaluation_state_distribution"] = {
+            "rows": int(len(eval_history_ids)),
+            "devices": int(eval_state_counts.size),
+            "states_per_device_min": int(eval_state_counts.min()) if len(eval_state_counts) else 0,
+            "states_per_device_median": float(eval_state_counts.median()) if len(eval_state_counts) else 0.0,
+            "states_per_device_max": int(eval_state_counts.max()) if len(eval_state_counts) else 0,
+            "devices_with_multiple_states": int((eval_state_counts > 1).sum()),
+        }
+        if not history_info["audit_rows_match_history"]:
+            raise ValueError("Label observation audit did not cover the reconstructed history used for training")
         LOG.info("History blocks: %s", history_info["block_sizes"])
         LOG.info("Matured history blocks: %s", history_info["matured_block_sizes"])
 
@@ -766,18 +846,54 @@ def run_training(
         )
     mix_positions = None
     mix_groups = None
+    row_sample_positions = None
+    row_sample_groups = None
+    queue_construction = None
     new_device_share = float(is_new.mean()) if history_from_test else None
     if support_in_eval is not None and history_eval_mask is not None and new_device_share is not None:
         known_pos = np.flatnonzero(eval_mask)[support_in_eval]
         new_pos = np.flatnonzero(history_eval_mask)
         if known_pos.size and new_pos.size:
+            snapshot_times = model_df["data16"].to_numpy(dtype=float)
+            unique_new_pos = select_latest_state_per_id(new_pos, ids, snapshot_times)
+            target_new = int(round(known_pos.size * new_device_share / (1.0 - new_device_share)))
+            if unique_new_pos.size < target_new:
+                LOG.warning(
+                    "Only %d unique new devices are available for the T+1 queue; target is %d. "
+                    "Duplicates will not be created.",
+                    unique_new_pos.size, target_new,
+                )
             mix_positions = sample_share_mix(
-                known_pos, new_pos, new_share=new_device_share, seed=seed,
+                known_pos, unique_new_pos, new_share=new_device_share, seed=seed, ids=ids,
             )
             mix_groups = np.where(history_eval_mask[mix_positions], "new", "known")
+            unique_composition = assert_unique_device_queue(ids[mix_positions], mix_groups)
+            row_sample_positions = sample_share_mix(
+                known_pos, new_pos, new_share=new_device_share, seed=seed, ids=ids,
+            )
+            row_sample_groups = np.where(history_eval_mask[row_sample_positions], "new", "known")
+            row_sample_composition = queue_composition(ids[row_sample_positions], row_sample_groups)
+            queue_construction = {
+                "main_scenario": "unique_device_last_state",
+                "state_rule": QUEUE_STATE_RULE,
+                "target_new_share": float(new_device_share),
+                "target_new_devices": int(target_new),
+                "available_unique_new_devices": int(unique_new_pos.size),
+                "insufficient_unique_new_devices": bool(unique_new_pos.size < target_new),
+                "evaluation_history_rows": int(new_pos.size),
+                "evaluation_history_devices": int(pd.Series(ids[new_pos]).nunique()),
+                "unique_device_queue": unique_composition,
+                "row_sample_queue": row_sample_composition,
+            }
             LOG.info(
-                "T+1 global queue mix: %d rows (%d known, %d new)",
-                len(mix_positions), int((mix_groups == "known").sum()), int((mix_groups == "new").sum()),
+                "T+1 unique-device queue: %d rows / %d ids (%d known, %d new)",
+                unique_composition["rows"], unique_composition["unique_ids"],
+                unique_composition["known_unique_ids"], unique_composition["new_unique_ids"],
+            )
+            LOG.info(
+                "T+1 row-sample diagnostic queue: %d rows / %d ids (%d new rows, %d unique new ids)",
+                row_sample_composition["rows"], row_sample_composition["unique_ids"],
+                row_sample_composition["new_rows"], row_sample_composition["new_unique_ids"],
             )
     LOG.info("Loaded %d train rows; positive rate=%.4f", len(train_df), float(train_df[LABEL_COL].mean()))
     split["class_rates"] = {
@@ -820,6 +936,7 @@ def run_training(
                 LOG.warning("T+1 support slice has a single class; slice metrics skipped")
         raw_history = None
         raw_mix = None
+        raw_mix_row_sample = None
         if history_eval_mask is not None:
             raw_history = predict_raw_probability(model, frame.loc[history_eval_mask])
             metrics[HISTORY_SLICE] = ranking_metrics(
@@ -831,30 +948,43 @@ def run_training(
                 name, metrics[HISTORY_SLICE]["pr_auc"], metrics[HISTORY_SLICE]["roc_auc"],
                 metrics[HISTORY_SLICE]["top_k"]["10%"]["precision_at_k"],
             )
-        if mix_positions is not None:
-            raw_mix = np.empty(len(mix_positions), dtype=float)
-            known_mix = mix_groups == "known"
+
+        def _score_mix(positions: np.ndarray, groups: np.ndarray) -> np.ndarray:
+            raw_scores = np.empty(len(positions), dtype=float)
+            known_mix = groups == "known"
             eval_lookup = {int(pos): i for i, pos in enumerate(np.flatnonzero(eval_mask))}
             history_lookup = {int(pos): i for i, pos in enumerate(np.flatnonzero(history_eval_mask))}
-            for i, pos in enumerate(mix_positions):
+            for i, pos in enumerate(positions):
                 if known_mix[i]:
-                    raw_mix[i] = raw_eval[eval_lookup[int(pos)]]
+                    raw_scores[i] = raw_eval[eval_lookup[int(pos)]]
                 else:
-                    raw_mix[i] = raw_history[history_lookup[int(pos)]]
-            score_mix = apply_calibrator(calibrator, raw_mix)
-            if np.unique(y[mix_positions]).size == 2:
-                metrics[GLOBAL_QUEUE] = ranking_metrics(
-                    y[mix_positions], raw_mix, ids[mix_positions], calibrated_probabilities=score_mix,
-                )
-                metrics[GLOBAL_QUEUE]["queue_groups"] = queue_group_breakdown(
-                    y[mix_positions], raw_mix, ids[mix_positions], mix_groups, alert_rate=0.10,
-                )
-                LOG.info(
-                    "%s global T+1 queue: PR-AUC=%.4f Precision@10%%=%.4f Recall@10%%=%.4f",
-                    name, metrics[GLOBAL_QUEUE]["pr_auc"],
-                    metrics[GLOBAL_QUEUE]["top_k"]["10%"]["precision_at_k"],
-                    metrics[GLOBAL_QUEUE]["top_k"]["10%"]["recall_at_k"],
-                )
+                    raw_scores[i] = raw_history[history_lookup[int(pos)]]
+            return raw_scores
+
+        def _store_mix_metrics(metric_key: str, positions: np.ndarray, groups: np.ndarray, raw_scores: np.ndarray) -> None:
+            score_mix = apply_calibrator(calibrator, raw_scores)
+            if np.unique(y[positions]).size != 2:
+                return
+            metrics[metric_key] = ranking_metrics(
+                y[positions], raw_scores, ids[positions], calibrated_probabilities=score_mix,
+            )
+            metrics[metric_key]["queue_groups"] = queue_group_breakdown(
+                y[positions], raw_scores, ids[positions], groups, alert_rate=0.10,
+            )
+            metrics[metric_key]["queue_composition"] = queue_composition(ids[positions], groups)
+            LOG.info(
+                "%s %s: PR-AUC=%.4f Precision@10%%=%.4f Recall@10%%=%.4f",
+                name, metric_key, metrics[metric_key]["pr_auc"],
+                metrics[metric_key]["top_k"]["10%"]["precision_at_k"],
+                metrics[metric_key]["top_k"]["10%"]["recall_at_k"],
+            )
+
+        if mix_positions is not None:
+            raw_mix = _score_mix(mix_positions, mix_groups)
+            _store_mix_metrics(GLOBAL_QUEUE, mix_positions, mix_groups, raw_mix)
+        if row_sample_positions is not None:
+            raw_mix_row_sample = _score_mix(row_sample_positions, row_sample_groups)
+            _store_mix_metrics(GLOBAL_QUEUE_ROW_SAMPLE, row_sample_positions, row_sample_groups, raw_mix_row_sample)
         LOG.info(
             "%s metrics: PR-AUC=%.4f ROC-AUC=%.4f Precision@10%%=%.4f",
             name, metrics["pr_auc"], metrics["roc_auc"], metrics["top_k"]["10%"]["precision_at_k"],
@@ -863,6 +993,7 @@ def run_training(
             "evaluation": raw_eval,
             "history": raw_history,
             "mix": raw_mix,
+            "mix_row_sample": raw_mix_row_sample,
             "support": raw_eval[support_in_eval] if support_in_eval is not None else None,
         }
         return model, calibrator, metrics, scores
@@ -1050,6 +1181,7 @@ def run_training(
             mix_positions=mix_positions,
             candidate_scores=candidate_scores,
             seed=seed,
+            row_sample_positions=row_sample_positions,
         ),
         "queue_policies": _queue_policies(
             y=y,
@@ -1058,6 +1190,7 @@ def run_training(
             mix_groups=mix_groups,
             candidate_scores=candidate_scores,
         ),
+        "queue_construction": queue_construction,
     }
     _write_training_report(
         reports_path, comparison, split, champion, final_calibration_info, ablation_results, history_info, extras,
@@ -1072,6 +1205,7 @@ def run_training(
         "fit_provenance": extras["fit_provenance"],
         "model_stability": extras["model_stability"],
         "queue_policies": extras["queue_policies"],
+        "queue_construction": extras["queue_construction"],
         "positive_rate": float(y.mean()),
         "comparison": comparison,
         "feature_ablation": ablation_results,

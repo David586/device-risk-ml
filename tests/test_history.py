@@ -53,6 +53,20 @@ def test_reconstructed_rows_contain_only_past_events(later_snapshot):
     assert (history["data16"] >= history["data18"]).all()
 
 
+def test_label_boundary_is_inclusive_at_horizon():
+    snapshot = pd.DataFrame([
+        _device("inside", {"data1": 20000, "data2": 20100, "data3": 20100 + 1 + LABEL_HORIZON}, 21000),
+        _device("outside", {"data1": 20000, "data2": 20100, "data3": 20100 + 1 + LABEL_HORIZON + 1}, 21000),
+    ])
+    history = reconstruct_history(snapshot, seed=42, max_gap=1)
+    labels = history.set_index("id")["label"]
+    cuts = history.set_index("id")["data16"]
+    assert int(cuts["inside"]) == 20101
+    assert int(cuts["outside"]) == 20101
+    assert int(labels["inside"]) == 1
+    assert int(labels["outside"]) == 0
+
+
 def test_label_is_next_event_within_horizon(later_snapshot):
     history = reconstruct_history(later_snapshot, seed=42)
     later = later_snapshot.set_index("id")

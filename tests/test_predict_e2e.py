@@ -178,13 +178,20 @@ def test_history_from_test_trains_on_new_devices_without_reading_label(tmp_path,
     for metrics in training["comparison"].values():
         assert metrics["new_device_history_slice"]["n"] > 0
         assert metrics["t1_global_queue"]["n"] > 0
+        assert metrics["t1_global_queue"]["n"] == metrics["t1_global_queue"]["queue_composition"]["unique_ids"]
+        assert metrics["t1_global_queue"]["queue_composition"]["duplicate_id_rows"] == 0
         assert "recall_at_k" in metrics["t1_global_queue"]["top_k"]["10%"]
+        assert metrics["t1_global_queue_row_sample"]["n"] > 0
     assert not {"flag18", "flag19", "add1", "add2"} & set(artifact["feature_names"])
     assert not any(name.endswith("_future") or name == "future_event_count" for name in artifact["feature_names"])
     assert artifact["metadata"]["history_rows"] == info["rows"]
     report = (tmp_path / "reports_zero" / "analysis_results.md").read_text(encoding="utf-8")
     assert "## История новых устройств T+1" in report
     assert "## Общая очередь, похожая на T+1" in report
+    assert "очередь уникальных устройств" in report
+    assert "### Сравнение с прежней выборкой состояний" in report
+    assert training["queue_construction"]["unique_device_queue"]["duplicate_id_rows"] == 0
+    assert training["queue_construction"]["state_rule"] == "latest_reconstructed_data16"
     assert "## Происхождение строк финального обучения" in report
     assert "## Устойчивость разницы Logistic Regression и CatBoost" in report
     assert "## Альтернативные политики очереди" in report

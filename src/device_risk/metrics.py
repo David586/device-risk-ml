@@ -28,8 +28,9 @@ def rank_scores(scores: np.ndarray, ids: np.ndarray) -> tuple[np.ndarray, np.nda
         raise ValueError("scores and ids must have equal length")
     if not np.isfinite(scores).all():
         raise ValueError("Scores must be finite")
-    # Descending score, then ascending id makes ties fully deterministic.
-    order = np.lexsort((ids, -scores))
+    # Descending score, then ascending id, then original position.
+    positions = np.arange(len(ids))
+    order = np.lexsort((positions, ids, -scores))
     ranks = np.empty(len(order), dtype=np.int64)
     ranks[order] = np.arange(1, len(order) + 1)
     return ranks, order
@@ -92,20 +93,66 @@ def ranking_metrics(y_true, scores, ids, alert_rates=(0.01, 0.05, 0.10, 0.20), c
     return result
 
 
+def order_indices_by_id(indices: np.ndarray, ids: np.ndarray) -> np.ndarray:
+    """Sort indices by device id, then by the original index."""
+    indices = np.asarray(indices)
+    if indices.size == 0:
+        return indices
+    id_values = np.asarray(ids).astype(str)[indices]
+    order = np.lexsort((indices, id_values))
+    return indices[order]
+
+
+def select_latest_state_per_id(
+    indices: np.ndarray,
+    ids: np.ndarray,
+    times: np.ndarray,
+) -> np.ndarray:
+    """Keep one row per id: the latest snapshot time, then the smallest index.
+
+    The rule uses only reconstructed state time. Labels and model scores are
+    ignored. The result does not depend on the input row order.
+    """
+    indices = np.asarray(indices)
+    if indices.size == 0:
+        return indices
+    ids = np.asarray(ids).astype(str)
+    times = np.asarray(times, dtype=float)
+    order = np.lexsort((indices, -times[indices], ids[indices]))
+    chosen: list[int] = []
+    seen: set[str] = set()
+    for idx in indices[order]:
+        device_id = str(ids[idx])
+        if device_id in seen:
+            continue
+        seen.add(device_id)
+        chosen.append(int(idx))
+    return np.asarray(chosen, dtype=int)
+
+
 def sample_share_mix(
     known_indices: np.ndarray,
     new_indices: np.ndarray,
     *,
     new_share: float,
     seed: int,
+    ids: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Draw a mixed index set with the T+1 known/new device shares."""
+    """Draw a mixed index set with the T+1 known/new shares.
+
+    Sampling is without replacement. If `ids` is given, both index sets are
+    ordered by device id first, so the draw does not depend on row order.
+    Duplicate ids are not created when either side is smaller than the target.
+    """
     known_indices = np.asarray(known_indices)
     new_indices = np.asarray(new_indices)
     if known_indices.size == 0 or new_indices.size == 0:
         raise ValueError("Both known and new index sets must be non-empty")
     if not 0 < float(new_share) < 1:
         raise ValueError("new_share must be between 0 and 1")
+    if ids is not None:
+        known_indices = order_indices_by_id(known_indices, ids)
+        new_indices = order_indices_by_id(new_indices, ids)
     rng = np.random.default_rng(seed)
     target_new = int(round(known_indices.size * float(new_share) / (1.0 - float(new_share))))
     if target_new <= new_indices.size:
@@ -119,6 +166,45 @@ def sample_share_mix(
     mixed = np.concatenate([np.asarray(chosen_known), np.asarray(chosen_new)])
     mixed.sort()
     return mixed
+
+
+def queue_composition(ids: np.ndarray, groups: np.ndarray) -> dict:
+    """Count rows and unique devices in a mixed known/new queue."""
+    ids = np.asarray(ids).astype(str)
+    groups = np.asarray(groups)
+    if len(ids) != len(groups):
+        raise ValueError("ids and groups must have equal length")
+    known = groups == "known"
+    new = groups == "new"
+    unique_ids = int(np.unique(ids).size) if len(ids) else 0
+    known_unique = int(np.unique(ids[known]).size) if known.any() else 0
+    new_unique = int(np.unique(ids[new]).size) if new.any() else 0
+    return {
+        "rows": int(len(ids)),
+        "unique_ids": unique_ids,
+        "known_rows": int(known.sum()),
+        "new_rows": int(new.sum()),
+        "known_unique_ids": known_unique,
+        "new_unique_ids": new_unique,
+        "duplicate_id_rows": int(len(ids) - unique_ids),
+        "new_row_share": float(new.mean()) if len(ids) else 0.0,
+        "new_device_share": float(new_unique / unique_ids) if unique_ids else 0.0,
+        "known_new_id_overlap": int(len(set(ids[known]).intersection(ids[new]))),
+    }
+
+
+def assert_unique_device_queue(ids: np.ndarray, groups: np.ndarray) -> dict:
+    """Fail if a device-level queue repeats an id or mixes the two groups."""
+    composition = queue_composition(ids, groups)
+    if composition["duplicate_id_rows"]:
+        raise ValueError(f"Device queue contains duplicate ids: {composition}")
+    if composition["known_new_id_overlap"]:
+        raise ValueError(f"Known and new queue ids overlap: {composition}")
+    if composition["known_rows"] != composition["known_unique_ids"]:
+        raise ValueError(f"Known queue rows are not unique devices: {composition}")
+    if composition["new_rows"] != composition["new_unique_ids"]:
+        raise ValueError(f"New queue rows are not unique devices: {composition}")
+    return composition
 
 
 def queue_group_breakdown(y_true, scores, ids, groups, *, alert_rate: float = 0.10) -> dict:
