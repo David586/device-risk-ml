@@ -1,0 +1,37 @@
+{
+  "train_rows": 303425,
+  "test_rows": 434863,
+  "shared_id_count": 303425,
+  "new_test_id_count": 131438,
+  "new_test_id_share": 0.30225151369511777,
+  "train_only_id_count": 0,
+  "shared_device_data16_delta": {
+    "count": 303425,
+    "negative_count": 0,
+    "zero_count": 0,
+    "positive_count": 303425,
+    "min": 1.0,
+    "median": 579.0,
+    "p05": 87.0,
+    "p95": 1498.0,
+    "max": 3630.0
+  },
+  "shared_device_data18_delta": {
+    "count": 303425,
+    "unchanged_count": 303425,
+    "changed_count": 0,
+    "median": 0.0
+  },
+  "train_data16_plus_data17": {
+    "min": 18594.0,
+    "median": 22153.0,
+    "max": 23334.0,
+    "nunique": 3527
+  },
+  "test_data16_plus_data17": {
+    "min": 23266.0,
+    "median": 23310.0,
+    "max": 23354.0,
+    "nunique": 89
+  }
+}

@@ -18,7 +18,7 @@ eda:
 
 train:
 	$(PYTHON) -m device_risk.train --train $(TRAIN) --test $(TEST) \
-		--validation-scheme temporal_data16 --sanity-scheme stratified \
+		--validation-scheme temporal_data16 --history-from-test \
 		--model-out $(MODEL) --reports-dir $(REPORTS) \
 		--alert-rate $(ALERT_RATE) --seed 42 \
 		--catboost-iterations 200 --catboost-depth 6 \

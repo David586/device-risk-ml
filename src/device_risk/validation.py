@@ -110,7 +110,9 @@ def validate_snapshot(
         )
 
     event_values = df[EVENT_COLS].to_numpy(dtype=float)
-    future_event_rows = int(((event_values > data16[:, None]) & (event_values > 0)).any(axis=1).sum())
+    # Events at data16 belong to the label window, so they are not yet usable
+    # as snapshot features. Count them with later timestamps.
+    future_event_rows = int(((event_values >= data16[:, None]) & (event_values > 0)).any(axis=1).sum())
 
     if role == "train":
         try:

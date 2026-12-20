@@ -50,7 +50,7 @@ def profile_snapshot(df: pd.DataFrame, *, include_target: bool = False) -> dict:
         "data18": _quantiles(df["data18"]),
         "device_age": _quantiles(df["data16"] - df["data18"]),
         "event_zero_share": {c: float(df[c].eq(0).mean()) for c in EVENT_COLS},
-        "event_future_rows": int(((df[EVENT_COLS].to_numpy(dtype=float) > df["data16"].to_numpy(dtype=float)[:, None]) & (df[EVENT_COLS].to_numpy(dtype=float) > 0)).any(axis=1).sum()),
+        "event_future_rows": int(((df[EVENT_COLS].to_numpy(dtype=float) >= df["data16"].to_numpy(dtype=float)[:, None]) & (df[EVENT_COLS].to_numpy(dtype=float) > 0)).any(axis=1).sum()),
         "flags": {
             c: {
                 "n_unique": int(df[c].nunique(dropna=True)),
@@ -159,7 +159,7 @@ def _write_markdown(report: dict, path: Path) -> None:
         f"- `data16`, мин / медиана / макс: {test['data16']['0.0']} / {test['data16']['0.5']} / {test['data16']['1.0']}",
         f"- `data18`, мин / медиана / макс: {test['data18']['0.0']} / {test['data18']['0.5']} / {test['data18']['1.0']}",
         f"- `data16 - data18`, мин / медиана / макс: {test['device_age']['0.0']} / {test['device_age']['0.5']} / {test['device_age']['1.0']}",
-        f"- Строк, где хотя бы одна метка события позже `data16`: {test['event_future_rows']}",
+        f"- Строк, где хотя бы одна метка события равна `data16` или позже: {test['event_future_rows']}",
         f"- Отрицательных значений `data17`: {test['numeric']['data17']['negative_count']:,} ({test['numeric']['data17']['negative_count'] / test['rows']:.3%}).",
         f"- Доля совпадений формулы `data17 = data16 - max(data1..data15)`: {test['data17_formula_check']['match_share']:.6%}",
         f"- `data16 + data17`, мин / медиана / макс: {test['data16_plus_data17']['0.0']} / {test['data16_plus_data17']['0.5']} / {test['data16_plus_data17']['1.0']}",
