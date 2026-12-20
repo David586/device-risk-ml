@@ -157,3 +157,186 @@ def _unique_preserve_order(values: np.ndarray) -> list:
         if value not in seen:
             seen.append(value)
     return seen
+
+
+def _cluster_row_indices(ids: np.ndarray) -> list[np.ndarray]:
+    ids = np.asarray(ids, dtype=str)
+    _, inverse = np.unique(ids, return_inverse=True)
+    return [np.flatnonzero(inverse == cluster) for cluster in range(int(inverse.max()) + 1)]
+
+
+def _precision_at_alert_rate(y: np.ndarray, scores: np.ndarray, ids: np.ndarray, alert_rate: float) -> float:
+    k = top_k_count(len(y), alert_rate=alert_rate)
+    if k == 0:
+        return 0.0
+    _, order = rank_scores(scores, ids)
+    return float(y[order[:k]].mean())
+
+
+def bootstrap_precision_delta(
+    y_true,
+    scores_a,
+    scores_b,
+    ids,
+    *,
+    alert_rate: float = 0.10,
+    n_bootstrap: int = 1000,
+    seed: int = 42,
+    cluster_by_id: bool = True,
+    margin: float = 0.01,
+) -> dict:
+    """Paired bootstrap of Precision@alert_rate for two score vectors.
+
+    When `cluster_by_id` is true, devices are resampled as units so several
+    reconstructed states of the same device are not treated as independent.
+    """
+    y = np.asarray(y_true, dtype=int)
+    a = np.asarray(scores_a, dtype=float)
+    b = np.asarray(scores_b, dtype=float)
+    ids = np.asarray(ids, dtype=str)
+    if not (len(y) == len(a) == len(b) == len(ids)):
+        raise ValueError("Bootstrap arrays must have equal length")
+    if n_bootstrap < 1:
+        raise ValueError("n_bootstrap must be positive")
+    point_a = _precision_at_alert_rate(y, a, ids, alert_rate)
+    point_b = _precision_at_alert_rate(y, b, ids, alert_rate)
+    rng = np.random.default_rng(seed)
+    deltas = np.empty(n_bootstrap, dtype=float)
+    values_a = np.empty(n_bootstrap, dtype=float)
+    values_b = np.empty(n_bootstrap, dtype=float)
+    if cluster_by_id:
+        clusters = _cluster_row_indices(ids)
+        n_clusters = len(clusters)
+        for i in range(n_bootstrap):
+            chosen = rng.integers(0, n_clusters, size=n_clusters)
+            index = np.concatenate([clusters[j] for j in chosen])
+            values_a[i] = _precision_at_alert_rate(y[index], a[index], ids[index], alert_rate)
+            values_b[i] = _precision_at_alert_rate(y[index], b[index], ids[index], alert_rate)
+            deltas[i] = values_b[i] - values_a[i]
+    else:
+        n = len(y)
+        for i in range(n_bootstrap):
+            index = rng.integers(0, n, size=n)
+            values_a[i] = _precision_at_alert_rate(y[index], a[index], ids[index], alert_rate)
+            values_b[i] = _precision_at_alert_rate(y[index], b[index], ids[index], alert_rate)
+            deltas[i] = values_b[i] - values_a[i]
+    return {
+        "n": int(len(y)),
+        "n_bootstrap": int(n_bootstrap),
+        "cluster_by_id": bool(cluster_by_id),
+        "alert_rate": float(alert_rate),
+        "precision_a": float(point_a),
+        "precision_b": float(point_b),
+        "delta_b_minus_a": float(point_b - point_a),
+        "delta_mean": float(deltas.mean()),
+        "delta_ci_low": float(np.quantile(deltas, 0.025)),
+        "delta_ci_high": float(np.quantile(deltas, 0.975)),
+        "precision_a_ci_low": float(np.quantile(values_a, 0.025)),
+        "precision_a_ci_high": float(np.quantile(values_a, 0.975)),
+        "precision_b_ci_low": float(np.quantile(values_b, 0.025)),
+        "precision_b_ci_high": float(np.quantile(values_b, 0.975)),
+        "share_delta_above_margin": float((deltas > margin).mean()),
+        "margin": float(margin),
+    }
+
+
+def select_queue_alerts(
+    scores,
+    ids,
+    groups,
+    *,
+    alert_rate: float = 0.10,
+    policy: str = "global",
+    min_new_budget_share: float | None = None,
+) -> np.ndarray:
+    """Return a boolean alert mask for one Top-K policy.
+
+    `global` ranks the whole park. `group` splits the same budget in proportion
+    to group size and ranks inside each group. `hybrid` keeps the global ranking
+    unless new devices would receive less than `min_new_budget_share` of the
+    budget; then the reserved new-device slots are filled first.
+    """
+    scores = np.asarray(scores, dtype=float)
+    ids = np.asarray(ids, dtype=str)
+    groups = np.asarray(groups)
+    if not (len(scores) == len(ids) == len(groups)):
+        raise ValueError("Queue arrays must have equal length")
+    if policy not in {"global", "group", "hybrid"}:
+        raise ValueError("policy must be global, group, or hybrid")
+    k = top_k_count(len(scores), alert_rate=alert_rate)
+    selected = np.zeros(len(scores), dtype=bool)
+    if k == 0:
+        return selected
+    _, order = rank_scores(scores, ids)
+    if policy == "global":
+        selected[order[:k]] = True
+        return selected
+
+    new_mask = groups == "new"
+    known_mask = ~new_mask
+    if policy == "group":
+        k_new = int(round(k * float(new_mask.mean()))) if new_mask.any() else 0
+        k_new = min(max(k_new, 0), int(new_mask.sum()), k)
+        k_known = min(k - k_new, int(known_mask.sum()))
+        if k_new:
+            new_order = order[new_mask[order]]
+            selected[new_order[:k_new]] = True
+        if k_known:
+            known_order = order[known_mask[order]]
+            selected[known_order[:k_known]] = True
+        return selected
+
+    if min_new_budget_share is None or not 0 <= float(min_new_budget_share) <= 1:
+        raise ValueError("hybrid policy requires min_new_budget_share between 0 and 1")
+    selected[order[:k]] = True
+    reserved = min(int(np.ceil(k * float(min_new_budget_share))), int(new_mask.sum()), k)
+    if int((selected & new_mask).sum()) >= reserved:
+        return selected
+    selected[:] = False
+    new_order = order[new_mask[order]]
+    selected[new_order[:reserved]] = True
+    remaining = k - reserved
+    if remaining:
+        leftover = order[~selected[order]]
+        selected[leftover[:remaining]] = True
+    return selected
+
+
+def evaluate_queue_policy(
+    y_true,
+    scores,
+    ids,
+    groups,
+    *,
+    alert_rate: float = 0.10,
+    policy: str = "global",
+    min_new_budget_share: float | None = None,
+) -> dict:
+    """Score one queue policy with the same labels used for champion selection."""
+    y = np.asarray(y_true, dtype=int)
+    selected = select_queue_alerts(
+        scores, ids, groups,
+        alert_rate=alert_rate, policy=policy, min_new_budget_share=min_new_budget_share,
+    )
+    groups = np.asarray(groups)
+    k = int(selected.sum())
+    found = int(y[selected].sum())
+    breakdown = {}
+    for name in _unique_preserve_order(groups):
+        mask = groups == name
+        alerts = int((selected & mask).sum())
+        group_found = int(y[selected & mask].sum())
+        breakdown[str(name)] = {
+            "n": int(mask.sum()),
+            "alerts": alerts,
+            "precision_in_alerts": float(group_found / alerts) if alerts else 0.0,
+            "found_events": group_found,
+        }
+    return {
+        "policy": policy,
+        "min_new_budget_share": None if min_new_budget_share is None else float(min_new_budget_share),
+        "k": k,
+        "precision_at_k": float(found / k) if k else 0.0,
+        "found_events": found,
+        "groups": breakdown,
+    }

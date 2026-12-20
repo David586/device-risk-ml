@@ -106,6 +106,72 @@ def reconstruct_history(
     return history
 
 
+def audit_reconstructed_labels(
+    history: pd.DataFrame,
+    snapshot: pd.DataFrame,
+    *,
+    horizon: int = LABEL_HORIZON,
+) -> dict:
+    """Check that reconstructed labels are fully observed in the later snapshot.
+
+    A reconstructed state is created only when a later event is already visible.
+    A negative label is valid only when that next event was observed after the
+    full horizon. A positive label may be assigned as soon as the event appears,
+    even if the remaining observation window is shorter than `horizon`.
+    The snapshot `label` column, if present, is never read.
+    """
+    source = snapshot.drop(columns=[LABEL_COL], errors="ignore")
+    empty = {
+        "rows": 0,
+        "rows_without_next_event": 0,
+        "negative_rows": 0,
+        "positive_rows": 0,
+        "negative_incomplete_horizon": 0,
+        "negative_without_next_event": 0,
+        "positive_incomplete_horizon": 0,
+        "states_after_last_event": 0,
+        "observation_horizon_min": None,
+        "observation_horizon_median": None,
+        "ok": True,
+    }
+    if history.empty:
+        return empty
+
+    src = source.set_index(ID_COL)
+    ids = history[ID_COL]
+    observation_end = ids.map(src[SNAPSHOT_TIME_COL]).to_numpy(dtype=float)
+    cut = history[SNAPSHOT_TIME_COL].to_numpy(dtype=float)
+    labels = history[LABEL_COL].to_numpy(dtype=int)
+    events = src.loc[ids, EVENT_COLS].to_numpy(dtype=float)
+    future = np.where((events > 0) & (events >= cut[:, None]), events, np.inf)
+    next_event = future.min(axis=1)
+    has_next = np.isfinite(next_event)
+    last_event = np.where(events > 0, events, -np.inf).max(axis=1)
+    observed_horizon = observation_end - cut
+    incomplete = observation_end < (cut + float(horizon))
+    negatives = labels == 0
+    positives = labels == 1
+    audit = {
+        "rows": int(len(history)),
+        "rows_without_next_event": int((~has_next).sum()),
+        "negative_rows": int(negatives.sum()),
+        "positive_rows": int(positives.sum()),
+        "negative_incomplete_horizon": int((negatives & incomplete).sum()),
+        "negative_without_next_event": int((negatives & ~has_next).sum()),
+        "positive_incomplete_horizon": int((positives & incomplete).sum()),
+        "states_after_last_event": int((cut > last_event).sum()),
+        "observation_horizon_min": float(observed_horizon.min()),
+        "observation_horizon_median": float(np.median(observed_horizon)),
+    }
+    audit["ok"] = (
+        audit["rows_without_next_event"] == 0
+        and audit["negative_incomplete_horizon"] == 0
+        and audit["negative_without_next_event"] == 0
+        and audit["states_after_last_event"] == 0
+    )
+    return audit
+
+
 def check_label_rule(train: pd.DataFrame, later: pd.DataFrame, *, horizon: int = LABEL_HORIZON) -> dict:
     """Compare train with its replay from the later snapshot.
 

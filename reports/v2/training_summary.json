@@ -1693,6 +1693,12 @@
     "evaluation_block_used_for_fit_or_calibration": true,
     "calibration_in_sample": false
   },
+  "train_block_sizes": {
+    "fit": 142968,
+    "calibration": 30815,
+    "evaluation": 45457,
+    "embargo": 84185
+  },
   "history_from_test": {
     "rows": 143488,
     "devices": 126174,
@@ -1729,6 +1735,339 @@
       "common_devices": 303425,
       "events_replayed_share": 1.0,
       "label_rule_agreement": 1.0
+    },
+    "label_observation_audit": {
+      "rows": 143488,
+      "rows_without_next_event": 0,
+      "negative_rows": 113324,
+      "positive_rows": 30164,
+      "negative_incomplete_horizon": 0,
+      "negative_without_next_event": 0,
+      "positive_incomplete_horizon": 22804,
+      "states_after_last_event": 0,
+      "observation_horizon_min": 1.0,
+      "observation_horizon_median": 1513.0,
+      "ok": true
+    },
+    "evaluation_unmatured_rows": 3017,
+    "evaluation_cut_after_eval_start": 1537,
+    "unmatured_calibration_rows": 2958
+  },
+  "fit_provenance": {
+    "final_fit": "all",
+    "sources": [
+      {
+        "source": "train",
+        "total": 303425,
+        "excluded": 30815,
+        "final_fit": 272610
+      },
+      {
+        "source": "reconstructed_history",
+        "total": 143488,
+        "excluded": 21547,
+        "final_fit": 121941
+      }
+    ],
+    "total_rows": 446913,
+    "excluded_rows": 52362,
+    "final_fit_rows": 394551,
+    "note": "Финальная модель обучена на всех строках, кроме блока калибровки. Для истории новых устройств исключены все состояния калибровочных устройств, включая строки, которые не входили в калибровку из-за незрелой к началу оценки метки."
+  },
+  "model_stability": {
+    "model_a": "logistic_regression",
+    "model_b": "catboost",
+    "n_bootstrap": 1000,
+    "seed": 42,
+    "slices": {
+      "evaluation": {
+        "n": 45457,
+        "n_bootstrap": 1000,
+        "cluster_by_id": false,
+        "alert_rate": 0.1,
+        "precision_a": 0.9207920792079208,
+        "precision_b": 0.9456545654565457,
+        "delta_b_minus_a": 0.02486248624862486,
+        "delta_mean": 0.02504708470847085,
+        "delta_ci_low": 0.01650165016501659,
+        "delta_ci_high": 0.03366336633663369,
+        "precision_a_ci_low": 0.9126512651265126,
+        "precision_a_ci_high": 0.9287128712871288,
+        "precision_b_ci_low": 0.939048404840484,
+        "precision_b_ci_high": 0.9524752475247524,
+        "share_delta_above_margin": 1.0,
+        "margin": 0.01
+      },
+      "t1_support_slice": {
+        "n": 21761,
+        "n_bootstrap": 1000,
+        "cluster_by_id": false,
+        "alert_rate": 0.1,
+        "precision_a": 0.9577205882352942,
+        "precision_b": 0.9604779411764706,
+        "delta_b_minus_a": 0.0027573529411764053,
+        "delta_mean": 0.0037904411764705867,
+        "delta_ci_low": -0.0059742647058823595,
+        "delta_ci_high": 0.013327205882352922,
+        "precision_a_ci_low": 0.9480698529411765,
+        "precision_a_ci_high": 0.9655330882352942,
+        "precision_b_ci_low": 0.9526654411764706,
+        "precision_b_ci_high": 0.9682904411764706,
+        "share_delta_above_margin": 0.101,
+        "margin": 0.01
+      },
+      "new_device_history_slice": {
+        "n": 21544,
+        "n_bootstrap": 1000,
+        "cluster_by_id": true,
+        "alert_rate": 0.1,
+        "precision_a": 0.6202414113277623,
+        "precision_b": 0.8319405756731661,
+        "delta_b_minus_a": 0.2116991643454038,
+        "delta_mean": 0.21228758273641382,
+        "delta_ci_low": 0.19412730924164148,
+        "delta_ci_high": 0.2338454730492804,
+        "precision_a_ci_low": 0.5991597050799012,
+        "precision_a_ci_high": 0.6396704142744394,
+        "precision_b_ci_low": 0.8138347260909935,
+        "precision_b_ci_high": 0.850326107579926,
+        "share_delta_above_margin": 1.0,
+        "margin": 0.01
+      },
+      "t1_global_queue": {
+        "n": 31187,
+        "n_bootstrap": 1000,
+        "cluster_by_id": true,
+        "alert_rate": 0.1,
+        "precision_a": 0.9518922386144965,
+        "precision_b": 0.9560615779345735,
+        "delta_b_minus_a": 0.004169339320077015,
+        "delta_mean": 0.004470597054888194,
+        "delta_ci_low": -0.004487215453671031,
+        "delta_ci_high": 0.013153884538318603,
+        "precision_a_ci_low": 0.9441708717283243,
+        "precision_a_ci_high": 0.9592948717948718,
+        "precision_b_ci_low": 0.9490213047356989,
+        "precision_b_ci_high": 0.9631295035185504,
+        "share_delta_above_margin": 0.098,
+        "margin": 0.01
+      }
     }
+  },
+  "queue_policies": {
+    "logistic_regression": [
+      {
+        "policy": "global",
+        "min_new_budget_share": null,
+        "k": 3118,
+        "precision_at_k": 0.9518922386144965,
+        "found_events": 2968,
+        "groups": {
+          "known": {
+            "n": 21761,
+            "alerts": 3106,
+            "precision_in_alerts": 0.952994204764971,
+            "found_events": 2960
+          },
+          "new": {
+            "n": 9426,
+            "alerts": 12,
+            "precision_in_alerts": 0.6666666666666666,
+            "found_events": 8
+          }
+        }
+      },
+      {
+        "policy": "group",
+        "min_new_budget_share": null,
+        "k": 3118,
+        "precision_at_k": 0.8527902501603593,
+        "found_events": 2659,
+        "groups": {
+          "known": {
+            "n": 21761,
+            "alerts": 2176,
+            "precision_in_alerts": 0.9577205882352942,
+            "found_events": 2084
+          },
+          "new": {
+            "n": 9426,
+            "alerts": 942,
+            "precision_in_alerts": 0.6104033970276008,
+            "found_events": 575
+          }
+        }
+      },
+      {
+        "policy": "hybrid",
+        "min_new_budget_share": 0.1,
+        "k": 3118,
+        "precision_at_k": 0.9236690186016677,
+        "found_events": 2880,
+        "groups": {
+          "known": {
+            "n": 21761,
+            "alerts": 2806,
+            "precision_in_alerts": 0.9536707056307911,
+            "found_events": 2676
+          },
+          "new": {
+            "n": 9426,
+            "alerts": 312,
+            "precision_in_alerts": 0.6538461538461539,
+            "found_events": 204
+          }
+        }
+      },
+      {
+        "policy": "hybrid",
+        "min_new_budget_share": 0.15,
+        "k": 3118,
+        "precision_at_k": 0.9066709429121231,
+        "found_events": 2827,
+        "groups": {
+          "known": {
+            "n": 21761,
+            "alerts": 2650,
+            "precision_in_alerts": 0.9535849056603773,
+            "found_events": 2527
+          },
+          "new": {
+            "n": 9426,
+            "alerts": 468,
+            "precision_in_alerts": 0.6410256410256411,
+            "found_events": 300
+          }
+        }
+      },
+      {
+        "policy": "hybrid",
+        "min_new_budget_share": 0.2,
+        "k": 3118,
+        "precision_at_k": 0.8890314304041051,
+        "found_events": 2772,
+        "groups": {
+          "known": {
+            "n": 21761,
+            "alerts": 2494,
+            "precision_in_alerts": 0.9554931836407378,
+            "found_events": 2383
+          },
+          "new": {
+            "n": 9426,
+            "alerts": 624,
+            "precision_in_alerts": 0.6233974358974359,
+            "found_events": 389
+          }
+        }
+      }
+    ],
+    "catboost": [
+      {
+        "policy": "global",
+        "min_new_budget_share": null,
+        "k": 3118,
+        "precision_at_k": 0.9560615779345735,
+        "found_events": 2981,
+        "groups": {
+          "known": {
+            "n": 21761,
+            "alerts": 2686,
+            "precision_in_alerts": 0.9549516008935219,
+            "found_events": 2565
+          },
+          "new": {
+            "n": 9426,
+            "alerts": 432,
+            "precision_in_alerts": 0.9629629629629629,
+            "found_events": 416
+          }
+        }
+      },
+      {
+        "policy": "group",
+        "min_new_budget_share": null,
+        "k": 3118,
+        "precision_at_k": 0.9207825529185375,
+        "found_events": 2871,
+        "groups": {
+          "known": {
+            "n": 21761,
+            "alerts": 2176,
+            "precision_in_alerts": 0.9604779411764706,
+            "found_events": 2090
+          },
+          "new": {
+            "n": 9426,
+            "alerts": 942,
+            "precision_in_alerts": 0.8290870488322718,
+            "found_events": 781
+          }
+        }
+      },
+      {
+        "policy": "hybrid",
+        "min_new_budget_share": 0.1,
+        "k": 3118,
+        "precision_at_k": 0.9560615779345735,
+        "found_events": 2981,
+        "groups": {
+          "known": {
+            "n": 21761,
+            "alerts": 2686,
+            "precision_in_alerts": 0.9549516008935219,
+            "found_events": 2565
+          },
+          "new": {
+            "n": 9426,
+            "alerts": 432,
+            "precision_in_alerts": 0.9629629629629629,
+            "found_events": 416
+          }
+        }
+      },
+      {
+        "policy": "hybrid",
+        "min_new_budget_share": 0.15,
+        "k": 3118,
+        "precision_at_k": 0.9570237331622835,
+        "found_events": 2984,
+        "groups": {
+          "known": {
+            "n": 21761,
+            "alerts": 2650,
+            "precision_in_alerts": 0.9566037735849057,
+            "found_events": 2535
+          },
+          "new": {
+            "n": 9426,
+            "alerts": 468,
+            "precision_in_alerts": 0.9594017094017094,
+            "found_events": 449
+          }
+        }
+      },
+      {
+        "policy": "hybrid",
+        "min_new_budget_share": 0.2,
+        "k": 3118,
+        "precision_at_k": 0.950288646568313,
+        "found_events": 2963,
+        "groups": {
+          "known": {
+            "n": 21761,
+            "alerts": 2494,
+            "precision_in_alerts": 0.9578989574979951,
+            "found_events": 2389
+          },
+          "new": {
+            "n": 9426,
+            "alerts": 624,
+            "precision_in_alerts": 0.9198717948717948,
+            "found_events": 574
+          }
+        }
+      }
+    ]
   }
 }

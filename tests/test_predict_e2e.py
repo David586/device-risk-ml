@@ -112,6 +112,9 @@ def test_final_fit_all_uses_every_training_row(tmp_path, train_frame, inference_
     assert calibration["final_fit"] == "all"
     assert calibration["evaluation_block_used_for_fit_or_calibration"] is True
     assert calibration["calibration_in_sample"] is False
+    provenance = training["fit_provenance"]
+    assert provenance["final_fit_rows"] == len(train_frame) - artifact["metadata"]["calibration_rows"]
+    assert provenance["sources"][0]["final_fit"] == provenance["final_fit_rows"]
     run_prediction(str(test_csv), str(model_path), str(tmp_path / "out.csv"), alert_rate=0.10)
     assert len(pd.read_csv(tmp_path / "out.csv")) == len(inference_frame)
 
@@ -182,6 +185,21 @@ def test_history_from_test_trains_on_new_devices_without_reading_label(tmp_path,
     report = (tmp_path / "reports_zero" / "analysis_results.md").read_text(encoding="utf-8")
     assert "## История новых устройств T+1" in report
     assert "## Общая очередь, похожая на T+1" in report
+    assert "## Происхождение строк финального обучения" in report
+    assert "## Устойчивость разницы Logistic Regression и CatBoost" in report
+    assert "## Альтернативные политики очереди" in report
+    assert "Исходное разбиение train:" in report
+    assert "Исходные train-строки повторно не используются." in report
+    assert "round(N_known * p_new / (1 - p_new))" in report
+    audit = info["label_observation_audit"]
+    assert audit["ok"] is True
+    assert audit["negative_incomplete_horizon"] == 0
+    assert audit["rows_without_next_event"] == 0
+    provenance = training["fit_provenance"]
+    assert provenance["final_fit_rows"] + provenance["excluded_rows"] == provenance["total_rows"]
+    assert "t1_global_queue" in training["model_stability"]["slices"]
+    assert training["model_stability"]["slices"]["t1_global_queue"]["n_bootstrap"] == 1000
+    assert {row["policy"] for row in training["queue_policies"]["logistic_regression"]} == {"global", "group", "hybrid"}
 
     _, artifact_flipped = train_with(test_frame.assign(label=1), "one")
     assert artifact_flipped["metadata"]["history_from_test"] == artifact["metadata"]["history_from_test"]

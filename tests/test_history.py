@@ -7,6 +7,7 @@ from device_risk.history import (
     LABEL_HORIZON,
     T1_MAX_GAP,
     TIME_VARYING_COLUMNS,
+    audit_reconstructed_labels,
     check_label_rule,
     device_group_masks,
     reconstruct_history,
@@ -67,6 +68,30 @@ def test_label_is_next_event_within_horizon(later_snapshot):
     assert labels["b"] == int(400 - gap_b <= LABEL_HORIZON)
     assert labels["c"] == 0
     assert "d" not in labels.index
+
+
+def test_negative_labels_require_a_fully_observed_horizon(later_snapshot):
+    history = reconstruct_history(later_snapshot, seed=42)
+    audit = audit_reconstructed_labels(history, later_snapshot)
+    assert audit["ok"] is True
+    assert audit["rows_without_next_event"] == 0
+    assert audit["negative_incomplete_horizon"] == 0
+    assert audit["states_after_last_event"] == 0
+    later = later_snapshot.set_index("id")
+    negatives = history[history["label"] == 0]
+    assert not negatives.empty
+    for row in negatives.itertuples():
+        observation_end = int(later.loc[row.id, "data16"])
+        source = later.loc[row.id, EVENT_COLS].to_numpy(dtype=float)
+        future = source[(source > 0) & (source >= row.data16)]
+        assert len(future) > 0
+        assert future.min() - row.data16 > LABEL_HORIZON
+        assert observation_end >= row.data16 + LABEL_HORIZON
+    # Device d has no later event after its last state, so a censored zero is never created.
+    assert "d" not in set(history["id"])
+    last_event_c = int(later_snapshot.set_index("id").loc["c", EVENT_COLS].max())
+    observation_end_c = int(later_snapshot.set_index("id").loc["c", "data16"])
+    assert observation_end_c < last_event_c + LABEL_HORIZON
 
 
 def test_time_varying_columns_are_blanked(later_snapshot):
