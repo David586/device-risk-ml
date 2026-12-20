@@ -10,8 +10,11 @@ from device_risk.history import (
     audit_reconstructed_labels,
     check_label_rule,
     device_group_masks,
+    profile_history_representativeness,
     reconstruct_history,
+    summarize_history_coverage,
 )
+from device_risk.metrics import select_latest_state_per_id
 from device_risk.schema import EVENT_COLS
 
 
@@ -150,6 +153,51 @@ def test_check_label_rule_replays_earlier_snapshot():
 
     broken = earlier.assign(label=[0, 0])
     assert check_label_rule(broken, later)["label_rule_agreement"] == 0.5
+
+
+def test_history_coverage_counts_excluded_devices_without_reading_label(later_snapshot):
+    history = reconstruct_history(later_snapshot, seed=42)
+    coverage = summarize_history_coverage(later_snapshot, history)
+    assert coverage["snapshot_devices"] == 4
+    assert coverage["history_devices"] == history["id"].nunique()
+    assert coverage["excluded_devices"] == 4 - coverage["history_devices"]
+    assert coverage["excluded_fewer_than_min_events"] == 0
+    labeled = summarize_history_coverage(later_snapshot.assign(label=1), history)
+    assert labeled == coverage
+    assert "d" not in set(history["id"])
+    profile = profile_history_representativeness(later_snapshot, history)
+    labeled_profile = profile_history_representativeness(later_snapshot.assign(label=1), history)
+    assert profile == labeled_profile
+    assert profile["covered"]["devices"] == coverage["history_devices"]
+    assert profile["excluded"]["devices"] == coverage["excluded_devices"]
+    if coverage["history_devices"]:
+        assert profile["last_state_vs_snapshot"]["share_last_state_equals_snapshot"] == 0.0
+
+
+def test_latest_reconstructed_state_is_deterministic_and_ignores_label(later_snapshot):
+    first = reconstruct_history(later_snapshot, seed=42)
+    second = reconstruct_history(later_snapshot.assign(label=1), seed=42)
+    pd.testing.assert_frame_equal(first, second)
+    chosen = select_latest_state_per_id(
+        np.arange(len(first)), first["id"].to_numpy(), first["data16"].to_numpy(),
+    )
+    chosen_again = select_latest_state_per_id(
+        np.arange(len(second)), second["id"].to_numpy(), second["data16"].to_numpy(),
+    )
+    np.testing.assert_array_equal(chosen, chosen_again)
+    latest = first.iloc[chosen].set_index("id")["data16"]
+    snapshot = later_snapshot.set_index("id")["data16"]
+    common = latest.index.intersection(snapshot.index)
+    assert (latest.loc[common] < snapshot.loc[common]).all()
+    shuffled = first.sample(frac=1.0, random_state=0).reset_index(drop=True)
+    shuffled_chosen = select_latest_state_per_id(
+        np.arange(len(shuffled)), shuffled["id"].to_numpy(), shuffled["data16"].to_numpy(),
+    )
+    assert set(shuffled.iloc[shuffled_chosen]["id"]) == set(latest.index)
+    assert (
+        shuffled.iloc[shuffled_chosen].set_index("id")["data16"].sort_index().tolist()
+        == latest.sort_index().tolist()
+    )
 
 
 def test_device_group_masks_never_split_a_device():

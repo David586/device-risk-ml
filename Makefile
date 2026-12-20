@@ -1,8 +1,8 @@
 PYTHON ?= python
 TRAIN ?= train_binar.csv
 TEST ?= test_binar.csv
-MODEL ?= models/device_risk_model.joblib
-REPORTS ?= reports
+MODEL ?= models/device_risk_model_v3.joblib
+REPORTS ?= reports/v3
 ALERT_RATE ?= 0.10
 
 .PHONY: all install eda train predict test

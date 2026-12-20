@@ -1,3 +1,4 @@
+import json
 import logging
 
 import numpy as np
@@ -193,6 +194,9 @@ def test_history_from_test_trains_on_new_devices_without_reading_label(tmp_path,
     assert training["queue_construction"]["unique_device_queue"]["duplicate_id_rows"] == 0
     assert training["queue_construction"]["state_rule"] == "latest_reconstructed_data16"
     assert "## Происхождение строк финального обучения" in report
+    assert "Сравнение покрытых и исключённых новых устройств" in report
+    assert info["representativeness"]["covered"]["devices"] == info["coverage"]["history_devices"]
+    assert info["representativeness"]["excluded"]["devices"] == info["coverage"]["excluded_devices"]
     assert "## Устойчивость разницы Logistic Regression и CatBoost" in report
     assert "## Альтернативные политики очереди" in report
     assert "Исходное разбиение train:" in report
@@ -208,8 +212,19 @@ def test_history_from_test_trains_on_new_devices_without_reading_label(tmp_path,
     assert training["model_stability"]["slices"]["t1_global_queue"]["n_bootstrap"] == 1000
     assert {row["policy"] for row in training["queue_policies"]["logistic_regression"]} == {"global", "group", "hybrid"}
 
-    _, artifact_flipped = train_with(test_frame.assign(label=1), "one")
+    training_flipped, artifact_flipped = train_with(test_frame.assign(label=1), "one")
     assert artifact_flipped["metadata"]["history_from_test"] == artifact["metadata"]["history_from_test"]
+    assert training_flipped["champion"] == training["champion"]
+    assert training_flipped["selection_basis"] == training["selection_basis"]
+    for name in training["comparison"]:
+        assert (
+            training_flipped["comparison"][name]["t1_global_queue"]["top_k"]["10%"]["precision_at_k"]
+            == training["comparison"][name]["t1_global_queue"]["top_k"]["10%"]["precision_at_k"]
+        )
+    assert training_flipped["queue_construction"] == training["queue_construction"]
+    assert training_flipped["history_from_test"]["representativeness"] == training["history_from_test"]["representativeness"]
+    assert artifact["metadata"]["final_calibration"]["calibrator_fit_on_final_model"] is True
+    assert artifact["metadata"]["final_calibration"]["metrics_refer_to_fit_block_model"] is True
 
     test_csv = tmp_path / "test_zero.csv"
     out = tmp_path / "out.csv"
@@ -247,3 +262,77 @@ def test_test_label_does_not_change_predictions(tmp_path, train_frame, inference
     run_prediction(str(second_csv), str(model_path), str(out2), alert_rate=0.1)
     a, b = pd.read_csv(out1), pd.read_csv(out2)
     pd.testing.assert_frame_equal(a, b)
+    diagnostics = json.loads(out1.with_suffix(".diagnostics.json").read_text(encoding="utf-8"))
+    assert diagnostics["artifact_version"] == 1
+    assert diagnostics["calibrator_present"] in {True, False}
+    assert "ran_at_utc" in diagnostics
+    assert diagnostics["drift_changes_predictions"] is False
+
+
+def test_predict_rejects_missing_feature_duplicate_ids_and_bad_artifact(tmp_path, train_frame, inference_frame):
+    train_csv = tmp_path / "train.csv"
+    model_path = tmp_path / "model.joblib"
+    train_frame.to_csv(train_csv, index=False)
+    run_training(
+        str(train_csv), str(model_path), validation_scheme="temporal_data16",
+        seed=4, catboost_iterations=8, catboost_depth=3,
+        reports_dir=str(tmp_path / "reports"), run_ablations=False,
+    )
+
+    missing = inference_frame.drop(columns=["data1"])
+    missing_csv = tmp_path / "missing.csv"
+    missing.to_csv(missing_csv, index=False)
+    with pytest.raises(Exception, match="Missing required|missing"):
+        run_prediction(str(missing_csv), str(model_path), str(tmp_path / "missing_out.csv"))
+
+    duplicated = pd.concat([inference_frame, inference_frame.iloc[[0]]], ignore_index=True)
+    dup_csv = tmp_path / "dup.csv"
+    duplicated.to_csv(dup_csv, index=False)
+    with pytest.raises(Exception, match="unique"):
+        run_prediction(str(dup_csv), str(model_path), str(tmp_path / "dup_out.csv"))
+
+    empty = inference_frame.iloc[0:0]
+    empty_csv = tmp_path / "empty.csv"
+    empty.to_csv(empty_csv, index=False)
+    with pytest.raises(Exception, match="empty"):
+        run_prediction(str(empty_csv), str(model_path), str(tmp_path / "empty_out.csv"))
+
+    broken = joblib.load(model_path)
+    broken.pop("feature_names")
+    bad_model = tmp_path / "bad.joblib"
+    joblib.dump(broken, bad_model)
+    test_csv = tmp_path / "test.csv"
+    inference_frame.to_csv(test_csv, index=False)
+    with pytest.raises(ValueError, match="missing required keys"):
+        run_prediction(str(test_csv), str(bad_model), str(tmp_path / "bad_out.csv"))
+
+
+def test_predict_works_without_label_and_without_calibrator(tmp_path, train_frame, inference_frame):
+    train_csv = tmp_path / "train.csv"
+    model_path = tmp_path / "model.joblib"
+    train_frame.to_csv(train_csv, index=False)
+    run_training(
+        str(train_csv), str(model_path), validation_scheme="temporal_data16",
+        seed=6, catboost_iterations=8, catboost_depth=3,
+        reports_dir=str(tmp_path / "reports"), run_ablations=False,
+    )
+    artifact = joblib.load(model_path)
+    artifact["calibrator"] = None
+    joblib.dump(artifact, model_path)
+
+    no_label = inference_frame.drop(columns=["label"])
+    test_csv = tmp_path / "nolabel.csv"
+    no_label.to_csv(test_csv, index=False)
+    extra = no_label.copy()
+    extra["unused_column"] = 1
+    extra_csv = tmp_path / "extra.csv"
+    extra.to_csv(extra_csv, index=False)
+
+    out = tmp_path / "out.csv"
+    result = run_prediction(str(test_csv), str(model_path), str(out), top_k=7)
+    predictions = pd.read_csv(out)
+    assert result["calibrator_present"] is False
+    assert int(predictions["alert"].sum()) == 7
+    assert list(predictions["risk_rank"]) == list(range(1, len(predictions) + 1))
+    run_prediction(str(extra_csv), str(model_path), str(tmp_path / "extra_out.csv"), top_k=7)
+    pd.testing.assert_frame_equal(pd.read_csv(out), pd.read_csv(tmp_path / "extra_out.csv"))

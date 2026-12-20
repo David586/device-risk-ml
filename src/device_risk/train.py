@@ -21,12 +21,15 @@ from .drift import build_drift_reference, compare_snapshots, diagnose_inference_
 from .features import build_features
 from .history import (
     LABEL_HORIZON,
+    MIN_EVENTS,
     T1_MAX_GAP,
     TIME_VARYING_FEATURES,
     audit_reconstructed_labels,
     check_label_rule,
     device_group_masks,
+    profile_history_representativeness,
     reconstruct_history,
+    summarize_history_coverage,
 )
 from .io import read_snapshot_csv
 from .metrics import (
@@ -374,6 +377,7 @@ def _write_training_report(
         "model_stability": extras.get("model_stability"),
         "queue_policies": extras.get("queue_policies"),
         "queue_construction": extras.get("queue_construction"),
+        "experiment_config": extras.get("experiment_config"),
     }
     _write_json(reports_dir / "training_summary.json", summary)
 
@@ -412,9 +416,11 @@ def _write_training_report(
             "- Сохранённая модель обучена только на блоке обучения и откалибрована только на блоке калибровки."
             if final_calibration["final_fit"] == "fit_block" else
             f"- После выбора чемпион переобучен на {final_calibration['final_fit_rows']} строках без блока калибровки. "
-            "Метрики в таблицах относятся к модели с блока обучения. Изотоническая калибровка построена на отложенном "
-            "блоке калибровки, который в финальное обучение не входит. `risk_score` всё равно нельзя читать как вероятность T+1: "
-            "калибровка видела только proxy-выборку. Решение принимается по `risk_rank`."
+            "Метрики в таблицах относятся к модели с блока обучения, не к переобученному артефакту. "
+            "Изотонический калибратор после переобучения заново строится по сырым скорам уже переобученной модели "
+            "на том же отложенном блоке калибровки, который в финальное обучение не входит. "
+            "`risk_score` всё равно нельзя читать как вероятность T+1: калибровка видела только proxy-выборку. "
+            "Решение принимается по `risk_rank`."
         ),
         "- Блок оценки также участвует в выборе чемпиона, поэтому метрика победителя слегка оптимистична.",
         "- `risk_rank` при инференсе — это порядок по сырому скору. Изотоническая калибровка не меняет порядок устройств и записывает только `risk_score`.",
@@ -465,14 +471,68 @@ def _write_training_report(
             f"Прошлые состояния устройств, которых нет в train, восстановлены по их строкам T+1: в признаках остаются "
             f"только события строго раньше момента `событие + 1..{history_info['max_gap']}`; метка — следующее новое "
             f"событие в пределах {history_info['horizon']}. Колонка `label` из test не читалась. "
+            "Это трансдуктивная схема: прошлые состояния тех же новых устройств, для которых затем строится прогноз T+1, "
+            "могут входить в обучение. Метка берётся только из уже наблюдаемого следующего события; признаки — только из прошлого относительно `c`. "
             f"Состояние строится только если следующее событие уже видно в снимке T+1; отсутствие события после последнего "
             f"снимка нулём не кодируется. "
             f"Блоки разбиты по устройствам. В fit и calibration входят только состояния, чья метка созрела к началу оценки. "
             f"Восстановлено строк: {history_info['rows']} "
             f"(устройств {history_info['devices']}, доля класса {history_info['positive_rate']:.4f}). "
             f"Доля новых устройств на T+1: {history_info['new_device_share_t1']:.4f}. "
-            "Это качество на прошлых состояниях новых устройств, не на срезе T+1.",
+            "Это оценка history states with observable next event, не качество на всех новых устройствах T+1.",
         ]
+        coverage = history_info.get("coverage") or {}
+        if coverage:
+            lines += [
+                "",
+                "Покрытие исторической выборки новых устройств:",
+                "",
+                f"- новых устройств на T+1: {coverage['snapshot_devices']};",
+                f"- устройств с хотя бы одним восстановленным состоянием: {coverage['history_devices']} "
+                f"({coverage['coverage_share']:.4f});",
+                f"- исключено устройств: {coverage['excluded_devices']};",
+                f"- из них меньше {coverage['min_events']} типов событий: {coverage['excluded_fewer_than_min_events']};",
+                f"- нет наблюдаемого следующего события после состояния с достаточной историей: "
+                f"{coverage['excluded_no_observable_next_event_state']};",
+                f"- исключены из-за случайного отступа при близких последних событиях: "
+                f"{coverage['excluded_gap_dependent']};",
+                f"- устройств, где покрытие зависит от seed отступа 1..{coverage['max_gap']}: "
+                f"{coverage['gap_dependent_devices']}.",
+                "Выборка не заполняется искусственными метками. Для независимой оценки всех новых устройств нужен срез T+2 "
+                "или отдельная схема с цензурированием.",
+            ]
+        representativeness = history_info.get("representativeness") or {}
+        if representativeness:
+            covered = representativeness.get("covered") or {}
+            excluded = representativeness.get("excluded") or {}
+            gap_rule = representativeness.get("gap_rule") or {}
+            last_state = representativeness.get("last_state_vs_snapshot") or {}
+            rec = gap_rule.get("reconstructed_recency") or {}
+            snap = gap_rule.get("snapshot_recency") or {}
+            delta = last_state.get("snapshot_minus_last_reconstructed_data16") or {}
+            lines += [
+                "",
+                "Сравнение покрытых и исключённых новых устройств по признакам T+1, без чтения `label`:",
+                "",
+                f"- покрытые ({covered.get('devices')}): возраст медиана {covered.get('device_age', {}).get('median')}, "
+                f"среднее {covered.get('device_age', {}).get('mean')}; "
+                f"давность последнего события медиана {covered.get('last_event_delta', {}).get('median')}; "
+                f"промежуток между последними событиями медиана {covered.get('last_event_gap', {}).get('median')}; "
+                f"число типов событий {covered.get('event_count')};",
+                f"- исключённые ({excluded.get('devices')}): возраст медиана {excluded.get('device_age', {}).get('median')}, "
+                f"среднее {excluded.get('device_age', {}).get('mean')}; "
+                f"давность последнего события медиана {excluded.get('last_event_delta', {}).get('median')}; "
+                f"промежуток между последними событиями медиана {excluded.get('last_event_gap', {}).get('median')}; "
+                f"число типов событий {excluded.get('event_count')};",
+                f"- давность реконструированных состояний: медиана {rec.get('median')}, "
+                f"p05 {rec.get('p05')}, p95 {rec.get('p95')}; "
+                f"давность на срезе T+1: медиана {snap.get('median')}, p05 {snap.get('p05')}, p95 {snap.get('p95')};",
+                f"- последнее реконструированное состояние совпало со строкой T+1 у доли "
+                f"{last_state.get('share_last_state_equals_snapshot')}; "
+                f"медиана `data16(T+1) - data16(последнее состояние)` = {delta.get('median')}.",
+                "Отступ 1..max_gap генерируется отдельно для каждого якорного события одним генератором с фиксированным seed. "
+                "Выбор последнего состояния детерминирован при том же seed, но зависит от нарисованного отступа.",
+            ]
         audit = history_info.get("label_observation_audit") or {}
         if audit:
             lines += [
@@ -660,7 +720,7 @@ def _write_training_report(
         "",
         "## Как читать метрики",
         "",
-        "Precision@10% — рабочая метрика: бюджет проверки в этом запуске равен 10% парка. Recall@10% и число найденных событий показывают, какую долю положительных строк очередь успевает забрать. PR-AUC описывает ранжирование целиком. ROC-AUC — дополнительная метрика. Brier и ECE описывают откалиброванный скор на proxy-выборке; их нужно смотреть отдельно для известных устройств и для истории новых устройств. Порог 0.5 по этому скору не использовать. Рабочее решение — `risk_rank` и `alert`. `risk_score` остаётся относительным скором.",
+        "Precision@10% — рабочая метрика этого исследования: бюджет проверки в этом запуске равен 10% парка. Это экспериментальное допущение, не подтверждённый штат проверок. Recall@10% и число найденных событий показывают, какую долю положительных строк очередь успевает забрать. PR-AUC описывает ранжирование целиком. ROC-AUC — дополнительная метрика. Brier и ECE описывают откалиброванный скор на proxy-выборке; их нужно смотреть отдельно для известных устройств и для истории новых устройств. Порог 0.5 по этому скору не использовать. Рабочее решение — `risk_rank` и `alert`. `risk_score` остаётся относительным скором.",
         "",
         "## Абляции признаков",
         "",
@@ -687,7 +747,9 @@ def _write_training_report(
         "",
         "## Оговорка по калибровке",
         "",
-        f"Калибровка финальной модели: `{final_calibration}`. Качество калибровки стоит перепроверить, когда появится следующий размеченный срез.",
+        f"Калибровка финальной модели: `{final_calibration}`. "
+        "Калибратор соответствует той модели, которая сохранена в артефакте: после `--final-fit all` он строится по скорам переобученной модели. "
+        "Качество калибровки стоит перепроверить, когда появится следующий размеченный срез.",
     ]
     (reports_dir / "analysis_results.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -771,13 +833,22 @@ def run_training(
                 raise ValueError(f"History {block} block is too small or has a single class")
         n_history = len(history)
         model_df = pd.concat([train_df, history[train_df.columns]], ignore_index=True)
+        coverage = summarize_history_coverage(test_df.loc[is_new], history)
+        representativeness = profile_history_representativeness(test_df.loc[is_new], history)
+        LOG.info("New-device history coverage: %s", coverage)
+        LOG.info("New-device history representativeness: %s", representativeness)
         history_info = {
             "rows": int(n_history),
             "devices": int(history["id"].nunique()),
             "positive_rate": float(history[LABEL_COL].mean()),
             "horizon": LABEL_HORIZON,
             "max_gap": T1_MAX_GAP,
+            "min_events": MIN_EVENTS,
+            "history_seed": int(seed),
             "new_device_share_t1": float(is_new.mean()),
+            "new_devices_t1": int(is_new.sum()),
+            "coverage": coverage,
+            "representativeness": representativeness,
             "block_sizes": {block: int(mask.sum()) for block, mask in history_masks.items()},
             "matured_block_sizes": {
                 "fit": int((history_masks["fit"] & history_matured).sum()),
@@ -865,6 +936,7 @@ def run_training(
                 )
             mix_positions = sample_share_mix(
                 known_pos, unique_new_pos, new_share=new_device_share, seed=seed, ids=ids,
+                require_unique_ids=True,
             )
             mix_groups = np.where(history_eval_mask[mix_positions], "new", "known")
             unique_composition = assert_unique_device_queue(ids[mix_positions], mix_groups)
@@ -884,6 +956,12 @@ def run_training(
                 "evaluation_history_devices": int(pd.Series(ids[new_pos]).nunique()),
                 "unique_device_queue": unique_composition,
                 "row_sample_queue": row_sample_composition,
+                "sampling_seed": int(seed),
+                "sampling_rule": (
+                    "without replacement after ordering candidate indices by device id; "
+                    "unique-device queue requires one row per id; row-sample diagnostic "
+                    "may repeat ids"
+                ),
             }
             LOG.info(
                 "T+1 unique-device queue: %d rows / %d ids (%d known, %d new)",
@@ -1049,6 +1127,8 @@ def run_training(
         "final_fit_rows": int(final_fit_mask.sum()),
         "evaluation_block_used_for_fit_or_calibration": final_fit != "fit_block",
         "calibration_in_sample": False,
+        "calibrator_fit_on_final_model": True,
+        "metrics_refer_to_fit_block_model": True,
     }
 
     # Ablations are always CatBoost on the same masks. They answer two questions
@@ -1137,7 +1217,11 @@ def run_training(
             "final_calibration": final_calibration_info,
             "python_version": platform.python_version(),
             "pandas_version": pd.__version__,
+            "numpy_version": np.__version__,
             "sklearn_version": sklearn.__version__,
+            "history_max_gap": T1_MAX_GAP,
+            "history_min_events": MIN_EVENTS,
+            "label_horizon": LABEL_HORIZON,
         },
     }
     joblib.dump(artifact, model_path, compress=3)
@@ -1191,6 +1275,26 @@ def run_training(
             candidate_scores=candidate_scores,
         ),
         "queue_construction": queue_construction,
+        "experiment_config": {
+            "seed": int(seed),
+            "history_seed": int(seed),
+            "sampling_seed": int(seed),
+            "alert_rate": float(alert_rate),
+            "validation_scheme": validation_scheme,
+            "final_fit": final_fit,
+            "history_from_test": bool(history_from_test),
+            "label_horizon": LABEL_HORIZON,
+            "history_max_gap": T1_MAX_GAP,
+            "history_min_events": MIN_EVENTS,
+            "history_gap_rule": "uniform integer in 1..max_gap after the anchor event",
+            "queue_state_rule": QUEUE_STATE_RULE,
+            "catboost_iterations": int(catboost_iterations),
+            "catboost_depth": int(catboost_depth),
+            "python_version": platform.python_version(),
+            "pandas_version": pd.__version__,
+            "numpy_version": np.__version__,
+            "sklearn_version": sklearn.__version__,
+        },
     }
     _write_training_report(
         reports_path, comparison, split, champion, final_calibration_info, ablation_results, history_info, extras,
