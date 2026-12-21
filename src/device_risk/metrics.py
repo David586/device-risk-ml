@@ -5,6 +5,30 @@ import math
 import numpy as np
 from sklearn.metrics import average_precision_score, brier_score_loss, log_loss, roc_auc_score
 
+from .models import as_binary_labels
+
+
+def _require_equal_length(**arrays) -> int:
+    lengths = {name: len(np.asarray(values)) for name, values in arrays.items()}
+    unique = set(lengths.values())
+    if len(unique) != 1:
+        raise ValueError(f"Arrays must have equal length: {lengths}")
+    return int(next(iter(unique)))
+
+
+def _as_finite_vector(values, *, name: str) -> np.ndarray:
+    array = np.asarray(values, dtype=float).reshape(-1)
+    if array.size and not np.isfinite(array).all():
+        raise ValueError(f"{name} contains NaN or infinite values")
+    return array
+
+
+def _as_unit_interval(values, *, name: str) -> np.ndarray:
+    array = _as_finite_vector(values, name=name)
+    if array.size and np.any((array < 0.0) | (array > 1.0)):
+        raise ValueError(f"{name} must lie in [0, 1]")
+    return array
+
 
 def top_k_count(n_rows: int, *, alert_rate: float | None = None, top_k: int | None = None) -> int:
     if n_rows < 0:
@@ -22,12 +46,10 @@ def top_k_count(n_rows: int, *, alert_rate: float | None = None, top_k: int | No
 
 
 def rank_scores(scores: np.ndarray, ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    scores = np.asarray(scores, dtype=float)
+    scores = _as_finite_vector(scores, name="scores")
     ids = np.asarray(ids, dtype=str)
     if len(scores) != len(ids):
         raise ValueError("scores and ids must have equal length")
-    if not np.isfinite(scores).all():
-        raise ValueError("Scores must be finite")
     # Descending score, then ascending id, then original position.
     positions = np.arange(len(ids))
     order = np.lexsort((positions, ids, -scores))
@@ -37,11 +59,14 @@ def rank_scores(scores: np.ndarray, ids: np.ndarray) -> tuple[np.ndarray, np.nda
 
 
 def ranking_metrics(y_true, scores, ids, alert_rates=(0.01, 0.05, 0.10, 0.20), calibrated_probabilities=None) -> dict:
-    y = np.asarray(y_true, dtype=int)
-    s = np.asarray(scores, dtype=float)
-    probability = s if calibrated_probabilities is None else np.asarray(calibrated_probabilities, dtype=float)
+    y = as_binary_labels(y_true, name="y_true")
+    s = _as_finite_vector(scores, name="scores")
     ids = np.asarray(ids, dtype=str)
-    if len(y) == 0 or len(y) != len(s):
+    probability = s if calibrated_probabilities is None else _as_unit_interval(
+        calibrated_probabilities, name="calibrated_probabilities",
+    )
+    n = _require_equal_length(y_true=y, scores=s, ids=ids, probability=probability)
+    if n == 0:
         raise ValueError("Invalid evaluation arrays")
     if np.unique(y).size < 2:
         raise ValueError("Evaluation labels must contain both classes")
@@ -50,19 +75,19 @@ def ranking_metrics(y_true, scores, ids, alert_rates=(0.01, 0.05, 0.10, 0.20), c
     order_by_probability = np.argsort(probability)
     calibration_bins = []
     absolute_gap = 0.0
-    for indices in np.array_split(order_by_probability, min(10, len(y))):
+    for indices in np.array_split(order_by_probability, min(10, n)):
         if len(indices) == 0:
             continue
         predicted_mean = float(probability[indices].mean())
         observed_rate = float(y[indices].mean())
-        absolute_gap += len(indices) / len(y) * abs(predicted_mean - observed_rate)
+        absolute_gap += len(indices) / n * abs(predicted_mean - observed_rate)
         calibration_bins.append({
             "n": int(len(indices)),
             "mean_predicted": predicted_mean,
             "observed_rate": observed_rate,
         })
     result = {
-        "n": int(len(y)),
+        "n": int(n),
         "positive_count": int(y.sum()),
         "positive_rate": float(y.mean()),
         "roc_auc": float(roc_auc_score(y, s)),
@@ -76,7 +101,7 @@ def ranking_metrics(y_true, scores, ids, alert_rates=(0.01, 0.05, 0.10, 0.20), c
     by_budget = {}
     positives = int(y.sum())
     for rate in alert_rates:
-        k = top_k_count(len(y), alert_rate=rate)
+        k = top_k_count(n, alert_rate=rate)
         selected = y[order[:k]] if k else np.array([], dtype=int)
         tp = int(selected.sum())
         precision = tp / k if k else 0.0
@@ -103,6 +128,21 @@ def order_indices_by_id(indices: np.ndarray, ids: np.ndarray) -> np.ndarray:
     return indices[order]
 
 
+def _validate_index_arrays(indices: np.ndarray, ids: np.ndarray, times: np.ndarray | None = None) -> None:
+    if indices.size == 0:
+        return
+    if indices.ndim != 1:
+        raise ValueError("indices must be one-dimensional")
+    if np.any(indices < 0) or np.any(indices >= len(ids)):
+        raise ValueError("indices contain values outside the id array")
+    if times is not None:
+        if len(times) != len(ids):
+            raise ValueError("ids and times must have equal length")
+        selected_times = np.asarray(times, dtype=float)[indices]
+        if not np.isfinite(selected_times).all():
+            raise ValueError("times must be finite for every selected index")
+
+
 def select_latest_state_per_id(
     indices: np.ndarray,
     ids: np.ndarray,
@@ -111,13 +151,17 @@ def select_latest_state_per_id(
     """Keep one row per id: the latest snapshot time, then the smallest index.
 
     The rule uses only reconstructed state time. Labels and model scores are
-    ignored. The result does not depend on the input row order.
+    ignored. Equal timestamps are broken by the smallest original index, so
+    the result does not depend on the input row order.
     """
     indices = np.asarray(indices)
-    if indices.size == 0:
-        return indices
     ids = np.asarray(ids).astype(str)
     times = np.asarray(times, dtype=float)
+    if len(times) != len(ids):
+        raise ValueError("ids and times must have equal length")
+    if indices.size == 0:
+        return indices.astype(int)
+    _validate_index_arrays(indices, ids, times)
     order = np.lexsort((indices, -times[indices], ids[indices]))
     chosen: list[int] = []
     seen: set[str] = set()
@@ -130,6 +174,12 @@ def select_latest_state_per_id(
     return np.asarray(chosen, dtype=int)
 
 
+def _assert_unique_ids(indices: np.ndarray, ids: np.ndarray, *, name: str) -> None:
+    selected = np.asarray(ids).astype(str)[np.asarray(indices)]
+    if selected.size != np.unique(selected).size:
+        raise ValueError(f"{name} must refer to unique device ids")
+
+
 def sample_share_mix(
     known_indices: np.ndarray,
     new_indices: np.ndarray,
@@ -137,11 +187,15 @@ def sample_share_mix(
     new_share: float,
     seed: int,
     ids: np.ndarray | None = None,
+    require_unique_ids: bool = False,
 ) -> np.ndarray:
     """Draw a mixed index set with the T+1 known/new shares.
 
     Sampling is without replacement. If `ids` is given, both index sets are
     ordered by device id first, so the draw does not depend on row order.
+    When `require_unique_ids` is true, each side must already contain unique
+    devices; this is the contract of the device-level T+1 queue. The row-sample
+    diagnostic may pass repeated ids and must leave `require_unique_ids` false.
     Duplicate ids are not created when either side is smaller than the target.
     """
     known_indices = np.asarray(known_indices)
@@ -150,7 +204,15 @@ def sample_share_mix(
         raise ValueError("Both known and new index sets must be non-empty")
     if not 0 < float(new_share) < 1:
         raise ValueError("new_share must be between 0 and 1")
+    if require_unique_ids and ids is None:
+        raise ValueError("require_unique_ids needs the id array")
     if ids is not None:
+        ids = np.asarray(ids).astype(str)
+        _validate_index_arrays(known_indices, ids)
+        _validate_index_arrays(new_indices, ids)
+        if require_unique_ids:
+            _assert_unique_ids(known_indices, ids, name="known_indices")
+            _assert_unique_ids(new_indices, ids, name="new_indices")
         known_indices = order_indices_by_id(known_indices, ids)
         new_indices = order_indices_by_id(new_indices, ids)
     rng = np.random.default_rng(seed)
@@ -209,12 +271,11 @@ def assert_unique_device_queue(ids: np.ndarray, groups: np.ndarray) -> dict:
 
 def queue_group_breakdown(y_true, scores, ids, groups, *, alert_rate: float = 0.10) -> dict:
     """Describe how a single Top-K queue spends its budget across groups."""
-    y = np.asarray(y_true, dtype=int)
-    s = np.asarray(scores, dtype=float)
+    y = as_binary_labels(y_true, name="y_true")
+    s = _as_finite_vector(scores, name="scores")
     ids = np.asarray(ids, dtype=str)
     groups = np.asarray(groups)
-    if not (len(y) == len(s) == len(ids) == len(groups)):
-        raise ValueError("Queue arrays must have equal length")
+    _require_equal_length(y_true=y, scores=s, ids=ids, groups=groups)
     _, order = rank_scores(s, ids)
     k = top_k_count(len(y), alert_rate=alert_rate)
     selected = np.zeros(len(y), dtype=bool)
@@ -275,13 +336,18 @@ def bootstrap_precision_delta(
 
     When `cluster_by_id` is true, devices are resampled as units so several
     reconstructed states of the same device are not treated as independent.
+    Sampling is with replacement: the same device id may appear more than once
+    in a bootstrap replicate. The observation unit is a device cluster when
+    clustering is on, otherwise a row. The interval is a percentile interval
+    of the paired difference; it is not a proof of superiority when it covers 0.
     """
-    y = np.asarray(y_true, dtype=int)
-    a = np.asarray(scores_a, dtype=float)
-    b = np.asarray(scores_b, dtype=float)
+    y = as_binary_labels(y_true, name="y_true")
+    a = _as_finite_vector(scores_a, name="scores_a")
+    b = _as_finite_vector(scores_b, name="scores_b")
     ids = np.asarray(ids, dtype=str)
-    if not (len(y) == len(a) == len(b) == len(ids)):
-        raise ValueError("Bootstrap arrays must have equal length")
+    n = _require_equal_length(y_true=y, scores_a=a, scores_b=b, ids=ids)
+    if n == 0:
+        raise ValueError("Bootstrap arrays must be non-empty")
     if n_bootstrap < 1:
         raise ValueError("n_bootstrap must be positive")
     point_a = _precision_at_alert_rate(y, a, ids, alert_rate)
@@ -300,16 +366,17 @@ def bootstrap_precision_delta(
             values_b[i] = _precision_at_alert_rate(y[index], b[index], ids[index], alert_rate)
             deltas[i] = values_b[i] - values_a[i]
     else:
-        n = len(y)
         for i in range(n_bootstrap):
             index = rng.integers(0, n, size=n)
             values_a[i] = _precision_at_alert_rate(y[index], a[index], ids[index], alert_rate)
             values_b[i] = _precision_at_alert_rate(y[index], b[index], ids[index], alert_rate)
             deltas[i] = values_b[i] - values_a[i]
     return {
-        "n": int(len(y)),
+        "n": int(n),
         "n_bootstrap": int(n_bootstrap),
         "cluster_by_id": bool(cluster_by_id),
+        "observation_unit": "device_id" if cluster_by_id else "row",
+        "sampling": "with_replacement",
         "alert_rate": float(alert_rate),
         "precision_a": float(point_a),
         "precision_b": float(point_b),
@@ -323,6 +390,7 @@ def bootstrap_precision_delta(
         "precision_b_ci_high": float(np.quantile(values_b, 0.975)),
         "share_delta_above_margin": float((deltas > margin).mean()),
         "margin": float(margin),
+        "ci_includes_zero": bool(np.quantile(deltas, 0.025) <= 0.0 <= np.quantile(deltas, 0.975)),
     }
 
 
@@ -338,15 +406,16 @@ def select_queue_alerts(
     """Return a boolean alert mask for one Top-K policy.
 
     `global` ranks the whole park. `group` splits the same budget in proportion
-    to group size and ranks inside each group. `hybrid` keeps the global ranking
-    unless new devices would receive less than `min_new_budget_share` of the
-    budget; then the reserved new-device slots are filled first.
+    to group size and ranks inside each group. If one group cannot fill its
+    quota, the remainder is given to still-unselected devices by the global
+    ranking. `hybrid` keeps the global ranking unless new devices would receive
+    less than `min_new_budget_share` of the budget; then the reserved
+    new-device slots are filled first.
     """
-    scores = np.asarray(scores, dtype=float)
+    scores = _as_finite_vector(scores, name="scores")
     ids = np.asarray(ids, dtype=str)
     groups = np.asarray(groups)
-    if not (len(scores) == len(ids) == len(groups)):
-        raise ValueError("Queue arrays must have equal length")
+    _require_equal_length(scores=scores, ids=ids, groups=groups)
     if policy not in {"global", "group", "hybrid"}:
         raise ValueError("policy must be global, group, or hybrid")
     k = top_k_count(len(scores), alert_rate=alert_rate)
@@ -370,6 +439,12 @@ def select_queue_alerts(
         if k_known:
             known_order = order[known_mask[order]]
             selected[known_order[:k_known]] = True
+        shortfall = k - int(selected.sum())
+        if shortfall:
+            leftover = order[~selected[order]]
+            selected[leftover[:shortfall]] = True
+        if int(selected.sum()) != k:
+            raise AssertionError("Group policy failed to fill the alert budget")
         return selected
 
     if min_new_budget_share is None or not 0 <= float(min_new_budget_share) <= 1:
@@ -399,12 +474,14 @@ def evaluate_queue_policy(
     min_new_budget_share: float | None = None,
 ) -> dict:
     """Score one queue policy with the same labels used for champion selection."""
-    y = np.asarray(y_true, dtype=int)
+    y = as_binary_labels(y_true, name="y_true")
     selected = select_queue_alerts(
         scores, ids, groups,
         alert_rate=alert_rate, policy=policy, min_new_budget_share=min_new_budget_share,
     )
     groups = np.asarray(groups)
+    if len(y) != len(selected):
+        raise ValueError("Queue arrays must have equal length")
     k = int(selected.sum())
     found = int(y[selected].sum())
     breakdown = {}
